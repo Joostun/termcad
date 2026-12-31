@@ -1,0 +1,182 @@
+"""3MF loader: zip of XML, parsed with expat (no tree kept, so large meshes stay cheap).
+
+Handles units, build-item and nested component transforms (row vectors, v' = [x y z 1] @ M,
+child first) and production-extension p:path references to other .model parts in the zip.
+"""
+from __future__ import annotations
+
+import posixpath
+import xml.etree.ElementTree as ET
+import zipfile
+import zlib
+from pathlib import Path
+from urllib.parse import unquote
+from xml.parsers import expat
+
+import numpy as np
+
+from partty.types import LoadError, Model
+
+CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+PROD = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
+UNITS = {"micron": 0.001, "millimeter": 1.0, "centimeter": 10.0,
+         "inch": 25.4, "foot": 304.8, "meter": 1000.0}
+
+
+class _Part:
+    """One parsed .model file: objects {id: {"v", "t", "comps"}}, build items, unit scale."""
+
+    def __init__(self, name: str, scale: float):
+        self.name, self.scale = name, scale
+        self.objects: dict[str, dict] = {}
+        self.items: list[tuple[str | None, str, np.ndarray]] = []
+
+
+def load(path) -> Model:
+    path = Path(path)
+    try:
+        with zipfile.ZipFile(path) as zf:
+            return _load(path, zf)
+    except zipfile.BadZipFile as e:
+        raise LoadError(f"{path.name}: not a valid 3MF file (damaged zip: {e}).") from None
+    except (zlib.error, EOFError) as e:
+        raise LoadError(f"{path.name}: 3MF archive is damaged ({e}).") from None
+
+
+def _load(path: Path, zf: zipfile.ZipFile) -> Model:
+    name = path.name
+    files = {n.lower(): n for n in zf.namelist()}
+    root = _main_model(zf, files, name)
+    parts: dict[str, _Part] = {}
+
+    def part(p: str | None, current: str) -> _Part:
+        key = current if not p else p.lstrip("/")
+        real = files.get(key.lower()) or files.get(unquote(key).lower())
+        if real is None:
+            raise LoadError(f"{name}: missing model part '{key}'.")
+        if real not in parts:
+            parts[real] = _parse(zf, real, name)
+        return parts[real]
+
+    out: list[np.ndarray] = []
+
+    def emit(pt: _Part, oid: str, m: np.ndarray, stack: tuple) -> None:
+        key = (pt.name, oid)
+        if key in stack:
+            raise LoadError(f"{name}: component cycle at object {oid} in {pt.name}.")
+        obj = pt.objects.get(oid)
+        if obj is None:
+            raise LoadError(f"{name}: reference to missing object {oid} in {pt.name}.")
+        if obj["t"] is not None and len(obj["t"]):
+            v, t = obj["v"], obj["t"]
+            if t.min() < 0 or t.max() >= len(v):
+                raise LoadError(f"{name}: object {oid} in {pt.name} has triangle indices out of range.")
+            tris = v[t] @ m[:3, :3] + m[3, :3]
+            out.append(tris)
+        for cpath, cid, cm in obj["comps"]:
+            emit(part(cpath, pt.name), cid, cm @ m, stack + (key,))
+
+    rootpart = part(root, root)
+    note = ""
+    items = rootpart.items
+    if not items:  # no <build>: show top-level objects rather than nothing
+        used = {c[1] for o in rootpart.objects.values() for c in o["comps"] if not c[0]}
+        items = [(None, oid, np.eye(4)) for oid in rootpart.objects if oid not in used]
+        note = "no build items; showing all objects"
+    for ipath, oid, m in items:
+        emit(part(ipath, rootpart.name), oid, m, ())
+
+    tris = np.concatenate(out) if out else np.empty((0, 3, 3))
+    tris = tris[np.isfinite(tris).all(axis=(1, 2))]
+    if len(tris) == 0:
+        raise LoadError(f"{name}: contains no triangles.")
+    return Model(path=path, tris=tris, note=note)
+
+
+def _main_model(zf: zipfile.ZipFile, files: dict[str, str], name: str) -> str:
+    rels = files.get("_rels/.rels")
+    if rels:
+        try:
+            for el in ET.fromstring(zf.read(rels)).iter():
+                target = el.get("Target")
+                if el.get("Type", "").endswith("/3dmodel") and target:
+                    t = posixpath.normpath(target.lstrip("/"))
+                    if t.lower() in files:
+                        return files[t.lower()]
+        except ET.ParseError:
+            pass  # fall back below
+    models = sorted((n for n in zf.namelist() if n.lower().endswith(".model")),
+                    key=lambda n: (not n.lower().startswith("3d/"), n))
+    if not models:
+        raise LoadError(f"{name}: no 3D model found inside the 3MF file.")
+    return models[0]
+
+
+def _transform(s: str | None, scale: float) -> np.ndarray:
+    m = np.eye(4)
+    if s:
+        vals = np.array(s.split(), dtype=np.float64)
+        if len(vals) != 12:
+            raise ValueError(f"transform needs 12 numbers, got {len(vals)}")
+        m[:, :3] = vals.reshape(4, 3)
+        m[3, :3] *= scale  # translation is in this part's unit
+    return m
+
+
+def _parse(zf: zipfile.ZipFile, member: str, name: str) -> _Part:
+    pt = _Part(member, 1.0)
+    state = {"obj": None, "build": False}
+    verts: list[str] = []
+    tris: list[str] = []
+
+    def start(tag: str, a: dict) -> None:
+        ns, _, local = tag.rpartition(" ")
+        if ns not in (CORE, ""):
+            return
+        if local == "vertex":
+            verts.extend((a["x"], a["y"], a["z"]))
+        elif local == "triangle":
+            tris.extend((a["v1"], a["v2"], a["v3"]))
+        elif local == "object":
+            state["obj"] = {"v": None, "t": None, "comps": []}
+            pt.objects[a["id"]] = state["obj"]
+        elif local == "component" and state["obj"] is not None:
+            state["obj"]["comps"].append(
+                (a.get(PROD + " path"), a["objectid"], _transform(a.get("transform"), pt.scale)))
+        elif local == "item" and state["build"]:
+            pt.items.append((a.get(PROD + " path"), a["objectid"], _transform(a.get("transform"), pt.scale)))
+        elif local == "build":
+            state["build"] = True
+        elif local == "model":
+            unit = a.get("unit", "millimeter").lower()
+            if unit not in UNITS:
+                raise LoadError(f"{name}: unknown unit '{unit}' in {member}.")
+            pt.scale = UNITS[unit]
+
+    def end(tag: str) -> None:
+        ns, _, local = tag.rpartition(" ")
+        if ns not in (CORE, ""):
+            return
+        if local == "mesh" and state["obj"] is not None:
+            state["obj"]["v"] = np.array(verts, dtype=np.float64).reshape(-1, 3) * pt.scale
+            state["obj"]["t"] = np.array(tris, dtype=np.int64).reshape(-1, 3)
+            verts.clear()
+            tris.clear()
+        elif local == "object":
+            state["obj"] = None
+        elif local == "build":
+            state["build"] = False
+
+    parser = expat.ParserCreate(namespace_separator=" ")
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    try:
+        with zf.open(member) as f:
+            parser.ParseFile(f)
+    except expat.ExpatError as e:
+        raise LoadError(f"{name}: {member} is damaged or truncated (XML error: {e}).") from None
+    except KeyError as e:
+        raise LoadError(f"{name}: {member} is missing required attribute {e}.") from None
+    except ValueError as e:
+        raise LoadError(f"{name}: {member} has a malformed number ({e}).") from None
+    return pt

@@ -1,0 +1,237 @@
+"""Vectorised orthographic scanline renderer: triangles or a flat image -> Frame of characters."""
+from __future__ import annotations
+
+import keyword
+import re
+from functools import cache
+from pathlib import Path
+
+import numpy as np
+
+from .types import Camera, Frame
+
+STYLES = ("ascii", "code", "blocks")
+RAMP = np.array(list(".,-~:;=!*#$@"))
+MAX_TRIS = 150_000
+AMBIENT = 0.25
+# Light fixed to the camera, in view space (x right, y away from viewer, z up): upper left, toward viewer.
+LIGHT = np.array([-0.5, -0.6, 0.8]) / np.linalg.norm([-0.5, -0.6, 0.8])
+BLOCK_RGB = np.array([205, 215, 235], float)            # light grey with a cool tint
+PALETTE = {                                             # syntax colours for "code" style
+    "ident": (139, 233, 253), "punct": (255, 184, 108), "digit": (189, 147, 249),
+    "keyword": (255, 121, 198), "string": (241, 250, 140), "comment": (98, 114, 164),
+}
+
+
+class Scene:
+    """Triangles centred on the bbox centre, scaled into the unit bounding sphere, with unit face normals."""
+
+    def __init__(self, tris):
+        v = np.asarray(tris, dtype=np.float64).reshape(-1, 3, 3)
+        v = v[np.isfinite(v).all(axis=(1, 2))]
+        if len(v):
+            lo, hi = v.reshape(-1, 3).min(0), v.reshape(-1, 3).max(0)
+            centre = (lo + hi) / 2
+            radius = np.sqrt(((v.reshape(-1, 3) - centre) ** 2).sum(1).max())
+            v = (v - centre) / (radius if radius > 0 else 1.0)
+        if len(v) > MAX_TRIS:
+            v = _decimate(v, MAX_TRIS)
+        n = np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0])
+        length = np.linalg.norm(n, axis=1)
+        good = length > 1e-12
+        self.v = np.ascontiguousarray(v[good])
+        self.normals = n[good] / length[good, None]
+        self.n = len(self.v)
+
+
+def _decimate(v, target):
+    """Snap vertices to an adaptive grid and drop collapsed/duplicate triangles so about `target` remain."""
+    area = 0.5 * np.linalg.norm(np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0]), axis=1).sum()
+    v32 = v.astype(np.float32)
+
+    def snap(h):
+        k = np.floor(v32 * np.float32(1 / h)).astype(np.int64) + int(2 / h) + 2
+        size = int(4 / h) + 6                            # keys fit in int64 for h > ~1e-6
+        key = k[..., 0] + size * (k[..., 1] + size * k[..., 2])
+        keep = (key[:, 0] != key[:, 1]) & (key[:, 1] != key[:, 2]) & (key[:, 0] != key[:, 2])
+        return k, key, keep
+
+    h = max(np.sqrt(2 * area / target), 1e-5)            # ~2 surviving triangles per surface cell
+    lo = hi = None                                        # lo: too many survive, hi: few enough
+    for _ in range(40):
+        count = int(snap(h)[2].sum())
+        if count > target:
+            lo = h
+        else:
+            hi = h
+        if lo is not None and hi is not None:
+            break
+        h = h * 1.6 if hi is None else h / 1.6
+    for _ in range(6):                                    # geometric bisection between lo and hi
+        if lo is None or hi is None:
+            break
+        mid = np.sqrt(lo * hi)
+        if snap(mid)[2].sum() > target:
+            lo = mid
+        else:
+            hi = mid
+    h = hi if hi is not None else h
+    k, key, keep = snap(h)
+    k, key = k[keep], key[keep]
+    _, first = np.unique(np.sort(key, axis=1), axis=0, return_index=True)
+    first.sort()
+    return (k[first] - (int(2 / h) + 2) + 0.5) * h
+
+
+def _rotation(yaw, pitch):
+    a, b = np.radians(yaw), np.radians(pitch)
+    rz = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]])
+    rx = np.array([[1, 0, 0], [0, np.cos(b), -np.sin(b)], [0, np.sin(b), np.cos(b)]])
+    return rx @ rz
+
+
+def _expand(counts):
+    """For counts [2, 0, 3] return owner [0, 0, 2, 2, 2] and position-within-owner [0, 1, 0, 1, 2]."""
+    owner = np.repeat(np.arange(len(counts)), counts)
+    starts = np.cumsum(counts) - counts
+    return owner, np.arange(len(owner)) - starts[owner]
+
+
+def _raster(scene, cam, w, h, aspect):
+    """Return (h, w) brightness, NaN where empty. `aspect` = pixel height / pixel width."""
+    shade = np.full(h * w, np.nan)
+    if scene.n == 0:
+        return shade.reshape(h, w)
+    r = _rotation(cam.yaw, cam.pitch)
+    p = scene.v @ r.T                                     # (n, 3, 3) view space
+    s = cam.zoom * min(w, h * aspect) / 2                 # unit sphere diameter fits the view at zoom 1
+    x = p[..., 0] * s + w / 2 + cam.pan_x * w
+    y = h / 2 - cam.pan_y * h - p[..., 2] * (s / aspect)
+    d = -p[..., 1]                                        # bigger = nearer
+
+    # Rows whose centres lie in [ymin, ymax); cull triangles that hit no pixel centre or are off-screen.
+    ymin, ymax = y.min(1), y.max(1)
+    r0 = np.maximum(np.ceil(ymin - 0.5), 0).astype(np.int64)
+    r1 = np.minimum(np.ceil(ymax - 0.5) - 1, h - 1).astype(np.int64)
+    keep = (r1 >= r0) & (x.max(1) > 0) & (x.min(1) < w)
+    idx = np.flatnonzero(keep)
+    if len(idx) == 0:
+        return shade.reshape(h, w)
+    x, y, d, r0, r1 = x[idx], y[idx], d[idx], r0[idx], r1[idx]
+
+    # Edges with endpoints ordered by y, so a shared edge is computed bit-identically by both triangles.
+    a, b = y[:, [0, 1, 2]], y[:, [1, 2, 0]]
+    xa, xb = x[:, [0, 1, 2]], x[:, [1, 2, 0]]
+    swap = a > b
+    ylo, yhi = np.where(swap, b, a), np.where(swap, a, b)
+    x0, x1 = np.where(swap, xb, xa), np.where(swap, xa, xb)
+    dy = yhi - ylo
+    slope = np.where(dy > 0, (x1 - x0) / np.where(dy > 0, dy, 1), 0)
+
+    # Depth plane d = c + gx*x + gy*y.
+    e1x, e1y, e1d = x[:, 1] - x[:, 0], y[:, 1] - y[:, 0], d[:, 1] - d[:, 0]
+    e2x, e2y, e2d = x[:, 2] - x[:, 0], y[:, 2] - y[:, 0], d[:, 2] - d[:, 0]
+    det = e1x * e2y - e1y * e2x
+    det = np.where(det == 0, np.inf, det)
+    gx = (e1d * e2y - e2d * e1y) / det
+    gy = (e1x * e2d - e2x * e1d) / det
+    c = d[:, 0] - gx * x[:, 0] - gy * y[:, 0]
+
+    # Expand triangles into rows, find the span [xl, xr) at the row centre.
+    t, k = _expand(r1 - r0 + 1)
+    row = r0[t] + k
+    yc = (row + 0.5)[:, None]
+    lo_t, hi_t = ylo[t], yhi[t]
+    cross = (yc >= lo_t) & (yc < hi_t)
+    xs = x0[t] + (yc - lo_t) * slope[t]
+    xl = np.where(cross, xs, np.inf).min(1)
+    xr = np.where(cross, xs, -np.inf).max(1)
+    c0 = np.maximum(np.ceil(xl - 0.5), 0).astype(np.int64)
+    c1 = np.minimum(np.ceil(xr - 0.5) - 1, w - 1).astype(np.int64)
+
+    # Expand rows into pixels.
+    u, k = _expand(np.maximum(c1 - c0 + 1, 0))
+    tri, row, col = t[u], row[u], c0[u] + k
+    depth = c[tri] + gx[tri] * (col + 0.5) + gy[tri] * (row + 0.5)
+    depth = np.clip(depth, d.min(1)[tri], d.max(1)[tri])
+
+    # Z-buffer: pack quantised depth (high 32 bits) and triangle index (low 32) into one int64 key.
+    q = np.clip((depth + 1.0) * 2.0**30, 0, 2**31 - 1).astype(np.int64)
+    zbuf = np.full(h * w, -1, np.int64)
+    np.maximum.at(zbuf, row * w + col, (q << 32) | idx[tri])
+    hit = zbuf >= 0
+    win = zbuf[hit] & 0xFFFFFFFF
+
+    nrm = scene.normals[win] @ r.T
+    nrm[nrm[:, 1] > 0] *= -1                              # face the viewer (bad winding is common)
+    shade[hit] = AMBIENT + (1 - AMBIENT) * np.maximum(nrm @ LIGHT, 0)
+    return shade.reshape(h, w)
+
+
+def _sample_image(img, cam, w, h, aspect):
+    """Nearest-neighbour map of a flat (ih, iw) image into an (h, w) view with zoom/pan; NaN outside."""
+    img = np.asarray(img, dtype=np.float64)
+    ih, iw = img.shape
+    if ih == 0 or iw == 0:
+        return np.full((h, w), np.nan)
+    s = cam.zoom * min(w / iw, h * aspect / ih)           # view width-units per image pixel
+    ix = np.floor(((np.arange(w) + 0.5) - w / 2 - cam.pan_x * w) / s + iw / 2).astype(np.int64)
+    iy = np.floor(((np.arange(h) + 0.5) - h / 2 + cam.pan_y * h) * aspect / s + ih / 2).astype(np.int64)
+    okx, oky = (ix >= 0) & (ix < iw), (iy >= 0) & (iy < ih)
+    out = img[np.clip(iy, 0, ih - 1)[:, None], np.clip(ix, 0, iw - 1)[None, :]]
+    out[~(oky[:, None] & okx[None, :])] = np.nan
+    return np.clip(out, 0, 1)
+
+
+@cache
+def _source():
+    """partty's own source, whitespace removed, with a per-character RGB array (syntax colours)."""
+    text = "\n".join(p.read_text(errors="replace") for p in sorted(Path(__file__).parent.rglob("*.py")))
+    chars = np.array(list(text)) if text else np.array(["#"])
+    cls = np.full(len(chars), "punct", dtype=object)
+    cls[np.char.isalpha(chars) | (chars == "_")] = "ident"
+    cls[np.char.isdigit(chars)] = "digit"
+    kw = r"\b(?:" + "|".join(keyword.kwlist + ["self"]) + r")\b"
+    token = re.compile(r"(?P<string>'''.*?'''|\"\"\".*?\"\"\"|'[^'\n]*'|\"[^\"\n]*\")|(?P<comment>#[^\n]*)"
+                       r"|(?P<keyword>" + kw + ")", re.S)
+    for m in token.finditer(text):                        # once, at first use
+        cls[m.start():m.end()] = m.lastgroup
+    keep = ~np.char.isspace(chars)
+    rgb = np.array([PALETTE[c] for c in cls[keep]], float).reshape(-1, 3)
+    return chars[keep], rgb
+
+
+def _style(shade, style, rows, cols):
+    filled = ~np.isnan(shade)
+    lum = np.where(filled, shade, 0.0)
+    if style == "ascii":
+        chars = np.where(filled, RAMP[np.clip(np.rint(lum * (len(RAMP) - 1)), 0, len(RAMP) - 1).astype(int)], " ")
+        return Frame(chars.astype("<U1"))
+    if style == "code":
+        src, rgb = _source()
+        k = (np.cumsum(filled.ravel()) - 1) % len(src)  # k-th filled cell gets the k-th character
+        chars = np.where(filled.ravel(), src[k], " ").reshape(rows, cols)
+        fg = (rgb[k] * lum.ravel()[:, None]).reshape(rows, cols, 3)
+        return Frame(chars.astype("<U1"), fg=np.rint(fg).astype(np.uint8))
+    top, bot = filled[0::2], filled[1::2]
+    rgb = np.rint(lum[..., None] * BLOCK_RGB).astype(np.uint8)
+    ctop, cbot = rgb[0::2], rgb[1::2]
+    chars = np.where(top, "▀", np.where(bot, "▄", " ")).astype("<U1")
+    fg = np.where(top[..., None], ctop, cbot)
+    bg = np.where(top[..., None], cbot, 0).astype(np.uint8)
+    return Frame(chars, fg=fg, bg=bg)
+
+
+def draw(scene_or_image, camera: Camera, cols: int, rows: int, style: str = "ascii") -> Frame:
+    """Render a Scene (or a 2-D brightness image, NaN = empty) into a cols x rows Frame."""
+    if style not in STYLES:
+        raise ValueError(f"unknown style {style!r}; choose one of {', '.join(STYLES)}")
+    cols, rows = max(int(cols), 0), max(int(rows), 0)
+    h, aspect = (2 * rows, 1.0) if style == "blocks" else (rows, 2.0)
+    if cols == 0 or rows == 0:
+        shade = np.full((h, cols), np.nan)
+    elif isinstance(scene_or_image, Scene):
+        shade = _raster(scene_or_image, camera, cols, h, aspect)
+    else:
+        shade = _sample_image(scene_or_image, camera, cols, h, aspect)
+    return _style(shade, style, rows, cols)

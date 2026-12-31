@@ -1,0 +1,521 @@
+"""The interactive viewer: header, the part, a status line and a prompt at the bottom.
+
+The part never moves on its own: input handlers only change the camera and ask for a
+render; at most one render is pending at a time, so a burst of keys draws one frame.
+"""
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+import numpy as np
+from rich.segment import Segment
+from rich.style import Style
+from rich.text import Text
+from textual import events, work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.strip import Strip
+from textual.suggester import Suggester
+from textual.widget import Widget
+from textual.widgets import Input, Static
+
+from partty.loaders import EXTENSIONS, load
+from partty.types import Camera, LoadError
+
+try:
+    from partty import render
+except ImportError:  # render.py is optional while developing; tests patch it
+    render = None
+
+VIEWS = {
+    "front": (0, 0), "back": (180, 0), "left": (90, 0), "right": (-90, 0),
+    "top": (0, 90), "bottom": (0, -90), "iso": (-35, 30),
+}
+COMMANDS = ("/open", "/view", "/style", "/info", "/help", "/quit")
+HELP = """\
+arrows turn 5°   shift+arrows 45°   drag turn   + - wheel zoom   w a s d pan
+1-7 front back left right top bottom iso   m style   r reset   [ ] prev/next file
+/open <path>  /view <name>  /style <name>  /info  /help  /quit   (or paste a path)"""
+
+
+def norm_yaw(a: float) -> float:
+    a = (a + 180) % 360 - 180
+    return 180.0 if a == -180 else a
+
+
+def parse_path(text: str) -> Path | None:
+    """Turn pasted or dropped text into a path: quotes, escaped spaces, file:// URLs, ~."""
+    lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+    if not lines:
+        return None
+    s = lines[0]
+    if s.startswith("& "):  # PowerShell-style drop: & 'C:\x.stl'
+        s = s[2:].strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "'\"":
+        s = s[1:-1]
+    elif s.lower().startswith("file://"):
+        u = urlparse(s)
+        s = unquote(u.path)
+        if u.netloc and u.netloc != "localhost":
+            s = f"//{u.netloc}{s}"
+        if re.match(r"^/[A-Za-z]:", s):  # file:///C:/x -> C:/x
+            s = s[1:]
+    elif os.name == "nt":
+        s = s.replace("\\ ", " ")
+    else:
+        s = re.sub(r"\\(.)", r"\1", s)
+    return Path(s).expanduser() if s else None
+
+
+def supported_files(folder: Path) -> list[Path]:
+    try:
+        files = [p for p in folder.iterdir() if p.suffix.lower() in EXTENSIONS and p.is_file()]
+    except OSError:
+        return []
+    return sorted(files, key=lambda p: p.name.lower())
+
+
+def frame_to_strips(frame) -> list[Strip]:
+    """One Strip per row; runs of equal fg/bg become one Segment."""
+    chars = np.ascontiguousarray(frame.chars, dtype="<U1")
+    rows, cols = chars.shape
+    if cols == 0:
+        return [Strip([]) for _ in range(rows)]
+    chars = np.where(chars == "", " ", chars)  # NUL cells would corrupt the line
+    lines = chars.view(f"<U{cols}").ravel()  # one str per row, no Python loop over cells
+    colour = [c for c in (frame.fg, frame.bg) if c is not None]
+    if not colour:
+        return [Strip([Segment(str(line).ljust(cols))], cols) for line in lines]
+    key = np.concatenate([c.astype(np.uint8) for c in colour], axis=2)  # (rows, cols, 3|6)
+    change = np.any(key[:, 1:] != key[:, :-1], axis=2)
+    styles: dict[bytes, Style] = {}
+    strips = []
+    for r in range(rows):
+        line = str(lines[r]).ljust(cols)
+        starts = np.concatenate(([0], np.flatnonzero(change[r]) + 1))
+        ends = np.append(starts[1:], cols)
+        segs = []
+        for a, b in zip(starts.tolist(), ends.tolist()):
+            k = key[r, a]
+            kb = k.tobytes()
+            st = styles.get(kb)
+            if st is None:
+                fg = bg = None
+                i = 0
+                if frame.fg is not None:
+                    fg = "rgb({},{},{})".format(*k[:3].tolist())
+                    i = 3
+                if frame.bg is not None:
+                    bg = "rgb({},{},{})".format(*k[i:i + 3].tolist())
+                st = styles[kb] = Style(color=fg, bgcolor=bg)
+            segs.append(Segment(line[a:b], st))
+        strips.append(Strip(segs, cols))
+    return strips
+
+
+class PathSuggester(Suggester):
+    """Completes command names, view/style names and filesystem paths after /open."""
+
+    def __init__(self) -> None:
+        super().__init__(use_cache=False, case_sensitive=True)
+
+    async def get_suggestion(self, value: str) -> str | None:
+        if not value.startswith("/"):
+            return None
+        if " " not in value:
+            return next((c + " " for c in COMMANDS if c.startswith(value) and c != value), None)
+        cmd, _, arg = value.partition(" ")
+        if cmd == "/view":
+            names = list(VIEWS)
+        elif cmd == "/style":
+            names = list(render.STYLES) if render else []
+        elif cmd == "/open":
+            return complete_path(arg, value[: len(value) - len(arg)])
+        else:
+            return None
+        return next((f"{cmd} {n}" for n in names if n.startswith(arg) and n != arg), None)
+
+
+def complete_path(arg: str, prefix: str) -> str | None:
+    cut = max(arg.rfind("/"), arg.rfind("\\") if os.name == "nt" else -1) + 1
+    head, tail = arg[:cut], arg[cut:]
+    folder = Path(os.path.expanduser(head)) if head else Path(".")
+    try:
+        entries = sorted(folder.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        return None
+    hidden = tail.startswith(".")
+    names = [
+        p.name + ("/" if p.is_dir() else "")
+        for p in entries
+        if p.name.startswith(tail) and (hidden or not p.name.startswith("."))
+        and (p.is_dir() or p.suffix.lower() in EXTENSIONS)
+    ]
+    if not names:
+        return None
+    common = os.path.commonprefix(names)
+    best = common if len(common) > len(tail) else names[0]
+    return None if best == tail else prefix + head + best
+
+
+class Prompt(Input):
+    BINDINGS = [
+        Binding("tab", "complete", "Complete", show=False),
+        Binding("escape", "leave", "Back", show=False),
+    ]
+
+    def action_complete(self) -> None:
+        if self._suggestion and len(self._suggestion) > len(self.value):
+            self.value = self._suggestion
+            self.cursor_position = len(self.value)
+
+    def action_leave(self) -> None:
+        self.value = ""
+        self.app.query_one(View).focus()
+
+
+class View(Widget, can_focus=True):
+    """Shows the last drawn Frame, or a hint when nothing is loaded."""
+
+    DEFAULT_CSS = "View { height: 1fr; }"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.strips: list[Strip] | None = None
+        self._drag: tuple[int, int] | None = None
+
+    def render_line(self, y: int) -> Strip:
+        w = self.size.width
+        if self.strips is None:
+            hint = ["Nothing open.", "", "Type /open <path>, paste a path, or drop a file here.",
+                    "partty opens " + " ".join(EXTENSIONS)]
+            top = (self.size.height - len(hint)) // 2
+            i = y - top
+            text = hint[i] if 0 <= i < len(hint) else ""
+            return Strip([Segment(text.center(w), Style(dim=i > 0))], w)
+        if y < len(self.strips):
+            return self.strips[y].crop_extend(0, w, None)
+        return Strip.blank(w)
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.app.request_render()
+
+    def on_key(self, event: events.Key) -> None:
+        if self.app.handle_view_key(event.key, event.character):
+            event.stop()
+            event.prevent_default()
+
+    def on_paste(self, event: events.Paste) -> None:
+        event.stop()
+        self.app.open_text(event.text)
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        self._drag = (event.screen_x, event.screen_y)
+        self.capture_mouse()
+
+    def on_mouse_up(self, event: events.MouseUp) -> None:
+        self._drag = None
+        self.release_mouse()
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        if self._drag is None or not event.button:
+            return
+        dx, dy = event.screen_x - self._drag[0], event.screen_y - self._drag[1]
+        self._drag = (event.screen_x, event.screen_y)
+        if dx or dy:
+            self.app.turn(dx * 3, -dy * 3)
+
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        event.stop()
+        self.app.zoom_by(1.25)
+
+    def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        event.stop()
+        self.app.zoom_by(1 / 1.25)
+
+
+class Partty(App):
+    CSS = """
+    #header { border: round $accent; border-title-color: $accent; height: 3; padding: 0 1; }
+    #status { height: auto; padding: 0 2; color: $text-muted; }
+    Prompt { border: round $foreground 50%; height: 3; }
+    Prompt:focus { border: round $accent; }
+    """
+    BINDINGS = [Binding("ctrl+c", "quit", "Quit", show=False, priority=True)]
+
+    def __init__(self, path: str | Path | None = None) -> None:
+        super().__init__(ansi_color=True)
+        self.start_path = path
+        self.camera = Camera()
+        self.style = render.STYLES[0] if render else "ascii"
+        self.model = None
+        self.scene = None
+        self.bbox = None
+        self.current: Path | None = None  # last file asked for, for [ / ] browsing
+        self.message = ""
+        self.generation = 0
+        self._pending = False
+
+    def compose(self) -> ComposeResult:
+        header = Static("no file", id="header")
+        header.border_title = "partty"
+        yield header
+        yield View()
+        yield Static("", id="status")
+        yield Prompt(placeholder="/open <path>   /help", suggester=PathSuggester(), select_on_focus=False)
+
+    def on_mount(self) -> None:
+        self.query_one(View).focus()
+        self.update_status()
+        if self.start_path:
+            self.open_path(Path(self.start_path).expanduser())
+
+    # ---- rendering -------------------------------------------------------
+    def request_render(self) -> None:
+        """Schedule one render after the queued input is handled; never more than one."""
+        if not self._pending:
+            self._pending = True
+            self.query_one(View).call_later(self._render)
+
+    def _render(self) -> None:
+        self._pending = False
+        view = self.query_one(View)
+        cols, rows = view.size.width, view.size.height
+        source = self.scene if self.scene is not None else (self.model.image if self.model else None)
+        if source is not None and cols > 0 and rows > 0:
+            try:
+                view.strips = frame_to_strips(render.draw(source, self.camera, cols, rows, self.style))
+            except Exception as e:  # a renderer bug must not crash the viewer
+                self.message = f"draw failed: {e}"
+        view.refresh()
+        self.update_status()
+
+    def update_status(self) -> None:
+        c = self.camera
+        z = f"{c.zoom:.2f}".rstrip("0")
+        z += "0" if z.endswith(".") else ""
+        line = f"yaw {c.yaw:g}  pitch {c.pitch:g}  zoom {z}x  {self.style}"
+        text = Text(line)
+        if self.message:
+            first, _, rest = self.message.partition("\n")
+            text.append("    " + first, "bold")
+            if rest:
+                text.append("\n" + rest)
+        self.query_one("#status", Static).update(text)
+
+    def say(self, message: str) -> None:
+        self.message = message
+        self.update_status()
+
+    # ---- camera ----------------------------------------------------------
+    def flat(self) -> bool:
+        return self.model is not None and self.model.image is not None and self.scene is None
+
+    def turn(self, dyaw: float, dpitch: float) -> None:
+        if self.flat():
+            self.say(self.model.note or "flat preview: it cannot be turned")
+            return
+        c = self.camera
+        c.yaw = norm_yaw(c.yaw + dyaw)
+        c.pitch = max(-90.0, min(90.0, c.pitch + dpitch))
+        self.message = ""
+        self.request_render()
+
+    def zoom_by(self, f: float) -> None:
+        self.camera.zoom = max(0.05, min(50.0, self.camera.zoom * f))
+        self.request_render()
+
+    def set_view(self, name: str) -> None:
+        if self.flat():
+            self.say(self.model.note or "flat preview: it cannot be turned")
+            return
+        self.camera.yaw, self.camera.pitch = VIEWS[name]
+        self.camera.pan_x = self.camera.pan_y = 0.0
+        self.say(name)
+        self.request_render()
+
+    def set_style(self, name: str) -> None:
+        self.style = name
+        self.request_render()
+
+    def handle_view_key(self, key: str, char: str | None) -> bool:
+        arrows = {"right": (5, 0), "left": (-5, 0), "up": (0, 5), "down": (0, -5)}
+        pans = {"w": (0, 0.05), "s": (0, -0.05), "a": (-0.05, 0), "d": (0.05, 0)}
+        base = key.removeprefix("shift+")
+        if base in arrows:
+            dy, dp = arrows[base]
+            k = 9 if key.startswith("shift+") else 1
+            self.turn(dy * k, dp * k)
+        elif char in ("+", "="):
+            self.zoom_by(1.25)
+        elif char == "-":
+            self.zoom_by(1 / 1.25)
+        elif char in pans:
+            self.camera.pan_x += pans[char][0]
+            self.camera.pan_y += pans[char][1]
+            self.request_render()
+        elif char and char in "1234567":
+            self.set_view(list(VIEWS)[int(char) - 1])
+        elif char == "m":
+            styles = list(render.STYLES)
+            self.set_style(styles[(styles.index(self.style) + 1) % len(styles)] if self.style in styles else styles[0])
+        elif char == "r":
+            self.camera = Camera()
+            self.message = ""
+            self.request_render()
+        elif char in ("[", "]"):
+            self.browse(1 if char == "]" else -1)
+        elif char == "/":
+            prompt = self.query_one(Prompt)
+            prompt.focus()
+            prompt.value = "/"
+            prompt.cursor_position = 1
+        elif char == "q":
+            self.exit()
+        else:
+            return False
+        return True
+
+    # ---- files -----------------------------------------------------------
+    def browse(self, step: int) -> None:
+        if self.current is None:
+            self.say("no file open")
+            return
+        files = supported_files(self.current.parent)
+        if not files:
+            self.say("no supported files in this folder")
+            return
+        names = [p.name for p in files]
+        if self.current.name in names:
+            i = (names.index(self.current.name) + step) % len(files)
+        else:
+            i = 0 if step > 0 else len(files) - 1
+        self.open_path(files[i])
+
+    def open_text(self, text: str) -> None:
+        path = parse_path(text)
+        if path is not None:
+            self.open_path(path)
+
+    def open_path(self, path: Path) -> None:
+        if path.is_dir():
+            files = supported_files(path)
+            if not files:
+                self.say(f"{path}: no {', '.join(EXTENSIONS)} files in this folder")
+                return
+            path = files[0]
+        self.current = path
+        self.generation += 1
+        self.say(f"loading {path.name} …")
+        self._load(path, self.generation)
+
+    @work(thread=True, exclusive=True, group="load")
+    def _load(self, path: Path, gen: int) -> None:
+        try:
+            model = load(path)
+            scene = bbox = None
+            if model.tris is not None:
+                pts = model.tris.reshape(-1, 3)
+                bbox = (pts.min(axis=0), pts.max(axis=0)) if len(pts) else None
+                scene = render.Scene(model.tris)
+            elif model.image is None:
+                raise LoadError(f"{path.name}: nothing to show in this file.")
+        except LoadError as e:
+            self.call_from_thread(self._failed, gen, str(e))
+        except Exception as e:  # never show a traceback for a bad file
+            self.call_from_thread(self._failed, gen, f"{path.name}: could not open ({type(e).__name__}: {e})")
+        else:
+            self.call_from_thread(self._loaded, gen, model, scene, bbox)
+
+    def _failed(self, gen: int, message: str) -> None:
+        if gen == self.generation:
+            self.say(message)
+
+    def _loaded(self, gen: int, model, scene, bbox) -> None:
+        if gen != self.generation:
+            return  # a newer file was opened meanwhile
+        self.model, self.scene, self.bbox = model, scene, bbox
+        self.message = model.note
+        self.query_one("#header", Static).update(self.header_text())
+        self.request_render()
+
+    def header_text(self) -> str:
+        m = self.model
+        if m is None:
+            return "no file"
+        if m.tris is None:
+            return f"{m.path.name}    flat preview"
+        size = "empty"
+        if self.bbox is not None:
+            d = self.bbox[1] - self.bbox[0]
+            size = f"{d[0]:.1f} x {d[1]:.1f} x {d[2]:.1f} mm"
+        return f"{m.path.name}    {size}    {len(m.tris):,} tris"
+
+    # ---- prompt ----------------------------------------------------------
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        text = event.value.strip()
+        event.input.value = ""
+        self.query_one(View).focus()
+        if text:
+            self.run_command(text)
+
+    def on_paste(self, event: events.Paste) -> None:
+        # A paste that reached the app (not consumed by the prompt) opens the path.
+        self.open_text(event.text)
+
+    def run_command(self, text: str) -> None:
+        cmd, _, arg = text.partition(" ")
+        arg = arg.strip()
+        if cmd not in COMMANDS + ("/exit", "/q"):
+            # Not a command: a pasted or typed path. "/word" alone is a typo'd command.
+            if re.fullmatch(r"/\w*", text) and not Path(text).exists():
+                self.say(f"unknown command {text}, try /help")
+            else:
+                self.open_text(text)
+            return
+        if cmd == "/open":
+            if arg:
+                self.open_text(arg)
+            else:
+                self.say("usage: /open <path>")
+        elif cmd == "/view":
+            if arg in VIEWS:
+                self.set_view(arg)
+            else:
+                self.say("views: " + " ".join(VIEWS))
+        elif cmd == "/style":
+            if arg in render.STYLES:
+                self.set_style(arg)
+                self.say(f"style {arg}")
+            else:
+                self.say("styles: " + " ".join(render.STYLES))
+        elif cmd == "/info":
+            self.say(self.info_text())
+        elif cmd == "/help":
+            self.say("keys and commands\n" + HELP)
+        else:
+            self.exit()
+
+    def info_text(self) -> str:
+        m = self.model
+        if m is None:
+            return "no file open"
+        try:
+            size = f"{m.path.stat().st_size / 1e6:.2f} MB"
+        except OSError:
+            size = "?"
+        parts = [str(m.path), size]
+        if m.tris is not None:
+            drawn = getattr(self.scene, "n", len(m.tris))
+            parts.append(f"{drawn:,} of {len(m.tris):,} tris drawn")
+            if self.bbox is not None:
+                lo, hi = self.bbox
+                parts.append("bbox " + " .. ".join("(" + ", ".join(f"{v:.1f}" for v in p) + ")" for p in (lo, hi)))
+        else:
+            parts.append("flat preview")
+        if m.note:
+            parts.append(m.note)
+        return "  |  ".join(parts)
