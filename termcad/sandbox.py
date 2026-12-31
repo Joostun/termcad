@@ -349,8 +349,9 @@ def _spawn(outdir: str) -> subprocess.Popen:
 
 
 def _child_sys_path() -> list[str]:
-    """The parent's sys.path for the child, minus '' and the working directory (`python -m termcad`
-    adds it), plus the folder termcad itself is imported from, so the child can always import it."""
+    """The parent's sys.path for the child, minus '' and the working directory (`python -m
+    termcad.cli`, `python -c ...` or an interactive interpreter put them there), plus the folder termcad
+    itself is imported from, so the child can always import it."""
     import termcad
     cwd = os.path.realpath(os.getcwd())
     home = os.path.dirname(os.path.dirname(os.path.realpath(termcad.__file__)))
