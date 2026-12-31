@@ -8,13 +8,14 @@ import threading
 import time
 from pathlib import Path
 
+import numpy as np
 import psutil
 import pytest
 
 from termcad import cli, sandbox
 from termcad.types import LoadError
 from tests.sandbox_targets_A import EVIL
-from tests.test_mesh import mesh, model, write_3mf
+from tests.test_mesh import TRI, mesh, model, write_3mf
 
 T = "tests.sandbox_targets_A:"
 ROOT = Path(__file__).resolve().parent.parent
@@ -302,3 +303,55 @@ def test_quitting_after_cancel_does_not_wait(tmp_path, tmpd, target):
     assert time.monotonic() - t < 8                            # not stop_grace (10 s) on top of start-up
     assert wait_for(lambda: not alive(pid), 8)
     assert wait_for(lambda: no_folders(tmpd), 5)
+
+
+# ---------------------------------------------------------------- review round 1: input limit (finding 1)
+
+def test_child_applies_render_limit_input(tmp_path):
+    m = sandbox.load_isolated(tmp_path / "x.3mf", _target=T + "limited")
+    assert m.tris.shape == (100, 3, 3) and m.colors.shape == (100, 3)
+    assert m.warnings == ["w0", "kept 100 of 5,000 triangles"]
+
+
+@pytest.mark.parametrize("target,match", [
+    ("unlimited", r"5,000 triangles"),
+    ("bad_dtype", r"triangles"),
+    ("bad_shape", r"triangles"),
+    ("bad_colors", r"colours"),
+    ("colors_only", r"colours"),
+    ("huge_image", r"preview"),
+])
+def test_parent_refuses_oversized_or_odd_arrays_before_loading(tmp_path, tmpd, monkeypatch, target, match):
+    from termcad import render
+    monkeypatch.setattr(render, "INPUT_MAX_TRIS", 1000, raising=False)
+    monkeypatch.setattr(sandbox, "IMAGE_MAX_PIXELS", 1_000_000)
+    loaded = []
+    real = np.load
+    monkeypatch.setattr(sandbox.np, "load", lambda *a, **k: loaded.append(a) or real(*a, **k))
+    with pytest.raises(LoadError, match=match):
+        sandbox.load_isolated(tmp_path / "x.3mf", _target=T + target)
+    assert not [a for a in loaded if str(a[0]).endswith(("tris.npy", "image.npy"))]
+    assert no_folders(tmpd)
+
+
+def test_parent_accepts_arrays_within_limits(tmp_path, monkeypatch):
+    from termcad import render
+    monkeypatch.setattr(render, "INPUT_MAX_TRIS", 5000, raising=False)
+    assert sandbox.load_isolated(tmp_path / "x.3mf", _target=T + "unlimited").tris.shape == (5000, 3, 3)
+    assert sandbox.load_isolated(tmp_path / "x.3mf", _target=T + "fine_image").image.shape == (30, 40)
+
+
+def test_parent_refuses_oversized_result_pickle(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox, "RESULT_MAX_BYTES", 100)
+    with pytest.raises(LoadError, match="too large"):
+        sandbox.load_isolated(tmp_path / "x.3mf", _target=T + "evil_model")
+
+
+def test_small_stl_in_process_is_limited_too(tmp_path, monkeypatch):
+    from termcad import render
+    from tests.test_mesh import write_binary_stl
+    p = write_binary_stl(tmp_path / "s.stl", np.tile(TRI, (50, 1, 1)))
+    monkeypatch.setattr(render, "limit_input",
+                        lambda t, c: (t[:10], None if c is None else c[:10], "kept 10"), raising=False)
+    m = sandbox.load(p)
+    assert len(m.tris) == 10 and m.warnings[-1] == "kept 10"

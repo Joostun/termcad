@@ -46,3 +46,63 @@ def evil_export(path, out, convert_big=False):
     Path(out).write_bytes(b"x")
     return Model(path, note=json.dumps({"source": "file", "meshes": 1, "instances": 1, "triangles": 1}),
                  warnings=["warn " + EVIL])
+
+
+# ---------------------------------------------------------------- review round 1: input limit
+
+def _tris(n):
+    t = np.zeros((n, 3, 3))
+    t[:, 1, 0] = 1
+    t[:, 2, 1] = 1
+    t[:, :, 2] = np.arange(n)[:, None]
+    return t
+
+
+def limited(path):
+    """5,000 triangles; a stand-in render.limit_input (as lane B defines it) keeps the first 100."""
+    from termcad import render
+
+    def stand_in(tris, colors):
+        if len(tris) <= 100:
+            return tris, colors, None
+        return tris[:100], None if colors is None else colors[:100], "kept 100 of 5,000 triangles"
+    render.limit_input = stand_in
+    return Model(path, tris=_tris(5000), colors=np.full((5000, 3), 7, np.uint8), warnings=["w0"])
+
+
+def _no_limit():
+    from termcad import render
+    render.limit_input = lambda tris, colors: (tris, colors, None)
+
+
+def unlimited(path):
+    """A child whose limit is bypassed (as a compromised child could): 5,000 triangles reach the files."""
+    _no_limit()
+    return Model(path, tris=_tris(5000))
+
+
+def bad_dtype(path):
+    _no_limit()
+    return Model(path, tris=_tris(10).astype(np.int64))
+
+
+def bad_shape(path):
+    _no_limit()
+    return Model(path, tris=np.zeros((10, 4, 3)))
+
+
+def bad_colors(path):
+    _no_limit()
+    return Model(path, tris=_tris(10), colors=np.zeros((11, 3), np.uint8))
+
+
+def colors_only(path):
+    return Model(path, colors=np.zeros((10, 3), np.uint8), image=np.zeros((4, 4)))
+
+
+def huge_image(path):
+    return Model(path, image=np.zeros((3000, 3000), np.float32))
+
+
+def fine_image(path):
+    return Model(path, image=np.full((30, 40), 0.5, np.float32))

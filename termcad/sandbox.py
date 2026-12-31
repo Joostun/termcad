@@ -32,6 +32,12 @@ called load_isolated return: nothing here registers atexit hooks or starts non-d
 Results: arrays (tris, colors, image) are written by the child to .npy files in a private temporary
 folder and read back by the parent, so a 10-million-float array costs one file write and one read;
 everything else (note, tree, warnings) is a small pickle in the same folder, which is always removed.
+The memory limit covers the child only, so the parent bounds what it takes back: the child passes tris
+and colors through render.limit_input (at most render.INPUT_MAX_TRIS triangles, its warning appended to
+Model.warnings), and the parent reads each .npy header before loading it and refuses (LoadError) a tris
+array with more than INPUT_MAX_TRIS triangles or not (n, 3, 3) float, colours that aren't (n, 3) uint8
+matching tris, an image that isn't 2-D float or has more than IMAGE_MAX_PIXELS pixels, and a result
+pickle over RESULT_MAX_BYTES. The in-process small-STL path goes through render.limit_input too.
 A child that exits without writing its result (or with a non-zero code) is reported as a crash.
 
 load(path, cancel=None, **opts) is the entry point for the app (opts such as convert_big=True reach the
@@ -69,6 +75,9 @@ TIMEOUT = 60.0
 POLL = 0.05
 INPROCESS_STL_BYTES = 2 * 1024 * 1024
 ARRAYS = ("tris", "colors", "image")
+FALLBACK_MAX_TRIS = 5_000_000   # used only while render.INPUT_MAX_TRIS doesn't exist
+IMAGE_MAX_PIXELS = 4096 * 4096  # as termcad_file.MAX_PREVIEW_PIXELS; previews are thumbnailed to 1024
+RESULT_MAX_BYTES = 64 << 20     # the pickled rest of the Model (note, tree, warnings)
 DEFAULT_TARGET = "termcad.loaders:load"
 STOP_GRACE = 10.0           # parent: seconds a SolidWorks child gets to stop after a stop request, then killed
 CHILD_STOP_GRACE = 30.0     # child: hard-exits this long after a stop request (or its parent's death)
@@ -102,7 +111,7 @@ def load(path, cancel: threading.Event | None = None, **opts) -> Model:
         small_stl = False
     if small_stl:
         from termcad.loaders import load as _load
-        return _load(p, **opts)
+        return _limit(_load(p, **opts))
     if sys.platform == "win32" and p.suffix.lower() in (".sldprt", ".sldasm"):
         iso.setdefault("timeout", SW_TIMEOUT)
     return load_isolated(p, cancel=cancel, opts=opts, **iso)
@@ -112,6 +121,22 @@ def load(path, cancel: threading.Event | None = None, **opts) -> Model:
 
 _BOOT = ("import sys, json; d = sys.argv[1]; spec = json.load(open(d + '/spec.json', encoding='utf-8')); "
          "sys.path[:] = spec['sys_path']; from termcad.sandbox import _child_main; _child_main(d, spec)")
+
+
+def _max_tris() -> int:
+    from termcad import render
+    return int(getattr(render, "INPUT_MAX_TRIS", FALLBACK_MAX_TRIS))
+
+
+def _limit(model):
+    """Pass the model's triangles through render.limit_input (if render has it), keeping its warning."""
+    from termcad import render
+    limit_input = getattr(render, "limit_input", None)
+    if limit_input is not None and getattr(model, "tris", None) is not None:
+        model.tris, model.colors, warning = limit_input(model.tris, model.colors)
+        if warning:
+            model.warnings = list(model.warnings or []) + [warning]
+    return model
 
 
 def _resolve(target: str):
@@ -155,7 +180,7 @@ def _child_main(outdir: str, spec: dict) -> None:
     threading.Thread(target=_watchdog, args=(outdir, parent, float(spec.get("child_grace", CHILD_STOP_GRACE))),
                      name="termcad-watchdog", daemon=True).start()
     try:
-        model = _resolve(spec["target"])(path, **spec.get("opts", {}))
+        model = _limit(_resolve(spec["target"])(path, **spec.get("opts", {})))
         meta = {}
         for name in ARRAYS:
             a = getattr(model, name, None)
@@ -246,6 +271,48 @@ def _stop_later(proc: subprocess.Popen, ps, outdir: str, limit: int, grace: floa
         finally:
             shutil.rmtree(outdir, ignore_errors=True)
     threading.Thread(target=run, name="termcad-stop", daemon=True).start()
+
+
+def _npy_header(file: str):
+    """(shape, dtype) from a .npy header, without reading the data."""
+    fmt = np.lib.format
+    try:
+        with open(file, "rb") as f:
+            version = fmt.read_magic(f)
+            if version == (1, 0):
+                shape, _, dtype = fmt.read_array_header_1_0(f)
+            elif version == (2, 0):
+                shape, _, dtype = fmt.read_array_header_2_0(f)
+            else:
+                raise ValueError(version)
+    except (OSError, ValueError, TypeError) as e:
+        raise LoadError(f"The loader returned an unreadable array ({type(e).__name__}).") from None
+    return shape, dtype
+
+
+def _check_arrays(outdir: str, names) -> None:
+    """Refuse arrays the parent shouldn't load: too many triangles, odd shapes or types, huge images."""
+    h = {n: _npy_header(os.path.join(outdir, n + ".npy")) for n in names}
+    floats = (np.dtype(np.float32), np.dtype(np.float64))
+    n = None
+    if "tris" in h:
+        shape, dtype = h["tris"]
+        if len(shape) != 3 or shape[1:] != (3, 3) or dtype not in floats:
+            raise LoadError(f"The loader returned malformed triangles ({shape}, {dtype}).")
+        n, cap = shape[0], _max_tris()
+        if n > cap:
+            raise LoadError(f"The loader returned {n:,} triangles, more than the {cap:,} termcad takes in.")
+    if "colors" in h:
+        shape, dtype = h["colors"]
+        if n is None or shape != (n, 3) or dtype != np.dtype(np.uint8):
+            raise LoadError(f"The loader returned colours that don't match the triangles ({shape}, {dtype}).")
+    if "image" in h:
+        shape, dtype = h["image"]
+        if len(shape) != 2 or dtype not in floats:
+            raise LoadError(f"The loader returned a malformed preview ({shape}, {dtype}).")
+        if shape[0] * shape[1] > IMAGE_MAX_PIXELS:
+            raise LoadError(f"The loader returned a preview of {shape[0]:,} x {shape[1]:,} pixels, "
+                            f"more than {IMAGE_MAX_PIXELS:,}.")
 
 
 def _spawn(outdir: str) -> subprocess.Popen:
@@ -345,6 +412,9 @@ def load_isolated(path, cancel: threading.Event | None = None, mem_limit: int | 
         if code != 0 or not os.path.exists(result_file):
             stats["outcome"] = "crashed"
             raise LoadError(f"The loader crashed (exit code {code}).")
+        if os.path.getsize(result_file) > RESULT_MAX_BYTES:
+            stats["outcome"] = "error"
+            raise LoadError(f"The loader's result is too large (over {_fmt(RESULT_MAX_BYTES)}).")
         with open(result_file, "rb") as f:
             (kind, payload), child_peak = pickle.load(f)
         peak = max(peak, child_peak)
@@ -356,7 +426,13 @@ def load_isolated(path, cancel: threading.Event | None = None, mem_limit: int | 
             stats["outcome"] = "confirm"
             raise ConfirmNeeded(*payload)
         model, meta = payload
-        for name in meta:
+        names = [n for n in ARRAYS if n in meta]    # never a file name chosen by the child
+        try:
+            _check_arrays(outdir, names)
+        except LoadError:
+            stats["outcome"] = "error"
+            raise
+        for name in names:
             setattr(model, name, np.load(os.path.join(outdir, name + ".npy"), allow_pickle=False))
         stats["outcome"] = "ok"
         return model
