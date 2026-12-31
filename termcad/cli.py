@@ -208,6 +208,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if model.note:
         say(model.note)
+    for w in model.warnings or ():
+        say(f"termcad: warning: {w}")
     try:
         print(ansi(frame, plain=not a.color))
         sys.stdout.flush()

@@ -10,11 +10,14 @@ Every POLL seconds the parent sums the RSS of the child and all its descendants 
 whole tree when it passes `mem_limit` (default min(25% of system RAM, 4 GB)), when `timeout` seconds
 pass, or when `cancel` (a threading.Event, e.g. set by Esc) is set. Errors come back as LoadError with a message for the status line.
 
-Stopping politely (cancel and timeout; a memory breach always kills at once). A SolidWorks load (.sldprt,
+Stopping politely (cancel, timeout, and any exception in the parent such as KeyboardInterrupt from
+Ctrl+C; a memory breach always kills at once). On Windows (POLITE_STOP) a SolidWorks load (.sldprt,
 .sldasm) may be driving SolidWorks itself, which should close its documents and restore its settings, so
 instead of killing it the parent asks it to stop (termcad.stopping.request_stop on its load folder; the
 loader sees stopping.stop_requested()) and kills it only if it is still running `stop_grace` seconds later
-(default STOP_GRACE = 10 s). Any other file is killed at once.
+(default STOP_GRACE = 10 s). Any other file, and SolidWorks files elsewhere (no SolidWorks to clean up,
+only the file parser), is killed at once. An exception other than LoadError (e.g. KeyboardInterrupt) is
+re-raised at once, the stop going on in the background as for a cancel.
   - cancel: load_isolated raises LoadError("Load cancelled.") promptly (within one POLL), never after the
     grace period. The wait-then-kill goes on in a daemon thread ("termcad-stop"), which also still kills at
     once on a memory breach and removes the load folder once the child has exited. Being a daemon, it never
@@ -24,6 +27,8 @@ loader sees stopping.stop_requested()) and kills it only if it is still running 
   - the child guards itself too: a watchdog thread in it hard-exits `child_grace` seconds (default
     CHILD_STOP_GRACE = 30 s) after a stop request, and treats its parent's death (the app quit, or was
     killed, while the stop was pending) as a stop request: it cleans up and exits within child_grace.
+    Once stopping (or orphaned) it also enforces `mem_limit` on itself and its descendants (psutil), so an
+    orphan can't run away while the parent is no longer watching.
     After any stop request the child removes its own load folder as it exits (the parent, which also
     removes it, may already be gone).
 So an app that quits during a load only has to set `cancel` (before or as it exits) and let the thread that
@@ -32,6 +37,12 @@ called load_isolated return: nothing here registers atexit hooks or starts non-d
 Results: arrays (tris, colors, image) are written by the child to .npy files in a private temporary
 folder and read back by the parent, so a 10-million-float array costs one file write and one read;
 everything else (note, tree, warnings) is a small pickle in the same folder, which is always removed.
+The memory limit covers the child only, so the parent bounds what it takes back: the child passes tris
+and colors through render.limit_input (at most render.INPUT_MAX_TRIS triangles, its warning appended to
+Model.warnings), and the parent reads each .npy header before loading it and refuses (LoadError) a tris
+array with more than INPUT_MAX_TRIS triangles or not (n, 3, 3) float, colours that aren't (n, 3) uint8
+matching tris, an image that isn't 2-D float or has more than IMAGE_MAX_PIXELS pixels, and a result
+pickle over RESULT_MAX_BYTES. The in-process small-STL path goes through render.limit_input too.
 A child that exits without writing its result (or with a non-zero code) is reported as a crash.
 
 load(path, cancel=None, **opts) is the entry point for the app (opts such as convert_big=True reach the
@@ -69,10 +80,14 @@ TIMEOUT = 60.0
 POLL = 0.05
 INPROCESS_STL_BYTES = 2 * 1024 * 1024
 ARRAYS = ("tris", "colors", "image")
+FALLBACK_MAX_TRIS = 5_000_000   # used only while render.INPUT_MAX_TRIS doesn't exist
+IMAGE_MAX_PIXELS = 4096 * 4096  # as termcad_file.MAX_PREVIEW_PIXELS; previews are thumbnailed to 1024
+RESULT_MAX_BYTES = 64 << 20     # the pickled rest of the Model (note, tree, warnings)
 DEFAULT_TARGET = "termcad.loaders:load"
 STOP_GRACE = 10.0           # parent: seconds a SolidWorks child gets to stop after a stop request, then killed
 CHILD_STOP_GRACE = 30.0     # child: hard-exits this long after a stop request (or its parent's death)
 POLITE_SUFFIXES = (".sldprt", ".sldasm")
+POLITE_STOP = sys.platform == "win32"   # SolidWorks (something to clean up) runs only on Windows
 WATCH_POLL = 0.1            # the child's watchdog
 EXIT_STOPPED = 75           # exit code of a child its own watchdog ended
 
@@ -102,7 +117,7 @@ def load(path, cancel: threading.Event | None = None, **opts) -> Model:
         small_stl = False
     if small_stl:
         from termcad.loaders import load as _load
-        return _load(p, **opts)
+        return _limit(_load(p, **opts))
     if sys.platform == "win32" and p.suffix.lower() in (".sldprt", ".sldasm"):
         iso.setdefault("timeout", SW_TIMEOUT)
     return load_isolated(p, cancel=cancel, opts=opts, **iso)
@@ -112,6 +127,22 @@ def load(path, cancel: threading.Event | None = None, **opts) -> Model:
 
 _BOOT = ("import sys, json; d = sys.argv[1]; spec = json.load(open(d + '/spec.json', encoding='utf-8')); "
          "sys.path[:] = spec['sys_path']; from termcad.sandbox import _child_main; _child_main(d, spec)")
+
+
+def _max_tris() -> int:
+    from termcad import render
+    return int(getattr(render, "INPUT_MAX_TRIS", FALLBACK_MAX_TRIS))
+
+
+def _limit(model):
+    """Pass the model's triangles through render.limit_input (if render has it), keeping its warning."""
+    from termcad import render
+    limit_input = getattr(render, "limit_input", None)
+    if limit_input is not None and getattr(model, "tris", None) is not None:
+        model.tris, model.colors, warning = limit_input(model.tris, model.colors)
+        if warning:
+            model.warnings = list(model.warnings or []) + [warning]
+    return model
 
 
 def _resolve(target: str):
@@ -133,18 +164,33 @@ def _parent_gone(parent) -> bool:
         return True
 
 
-def _watchdog(outdir: str, parent, grace: float) -> None:
-    """Child side: hard-exit `grace` s after a stop request; the parent's death counts as one."""
+def _end_self(outdir: str) -> None:
+    """Child side: kill our descendants, remove the load folder, exit at once."""
+    try:
+        for k in psutil.Process().children(recursive=True):
+            try:
+                k.kill()
+            except psutil.Error:
+                pass
+    except psutil.Error:
+        pass
+    shutil.rmtree(outdir, ignore_errors=True)   # after a stop nobody reads it; the parent may be gone
+    os._exit(EXIT_STOPPED)
+
+
+def _watchdog(outdir: str, parent, grace: float, limit: int | None = None) -> None:
+    """Child side: hard-exit `grace` s after a stop request; the parent's death counts as one. While
+    stopping, also exit at once when this process and its descendants use more than `limit` bytes."""
     stop_at, gone = None, False
+    me = psutil.Process()
     while True:
         if not gone and _parent_gone(parent):
             gone = True
             stopping.request_stop(outdir)   # let the loader clean up as for a cancel
         if stop_at is None and (gone or os.path.exists(stopping.stop_file(outdir))):
             stop_at = time.monotonic()
-        if stop_at is not None and time.monotonic() - stop_at >= grace:
-            shutil.rmtree(outdir, ignore_errors=True)   # after a stop nobody reads it; the parent may be gone
-            os._exit(EXIT_STOPPED)
+        if stop_at is not None and (time.monotonic() - stop_at >= grace or (limit and _tree_rss(me) > limit)):
+            _end_self(outdir)
         time.sleep(WATCH_POLL)
 
 
@@ -152,10 +198,11 @@ def _child_main(outdir: str, spec: dict) -> None:
     path = spec["path"]
     parent = spec.get("parent")
     stopping.install(outdir)
-    threading.Thread(target=_watchdog, args=(outdir, parent, float(spec.get("child_grace", CHILD_STOP_GRACE))),
+    threading.Thread(target=_watchdog, args=(outdir, parent, float(spec.get("child_grace", CHILD_STOP_GRACE)),
+                                             spec.get("mem_limit")),
                      name="termcad-watchdog", daemon=True).start()
     try:
-        model = _resolve(spec["target"])(path, **spec.get("opts", {}))
+        model = _limit(_resolve(spec["target"])(path, **spec.get("opts", {})))
         meta = {}
         for name in ARRAYS:
             a = getattr(model, name, None)
@@ -248,6 +295,48 @@ def _stop_later(proc: subprocess.Popen, ps, outdir: str, limit: int, grace: floa
     threading.Thread(target=run, name="termcad-stop", daemon=True).start()
 
 
+def _npy_header(file: str):
+    """(shape, dtype) from a .npy header, without reading the data."""
+    fmt = np.lib.format
+    try:
+        with open(file, "rb") as f:
+            version = fmt.read_magic(f)
+            if version == (1, 0):
+                shape, _, dtype = fmt.read_array_header_1_0(f)
+            elif version == (2, 0):
+                shape, _, dtype = fmt.read_array_header_2_0(f)
+            else:
+                raise ValueError(version)
+    except (OSError, ValueError, TypeError) as e:
+        raise LoadError(f"The loader returned an unreadable array ({type(e).__name__}).") from None
+    return shape, dtype
+
+
+def _check_arrays(outdir: str, names) -> None:
+    """Refuse arrays the parent shouldn't load: too many triangles, odd shapes or types, huge images."""
+    h = {n: _npy_header(os.path.join(outdir, n + ".npy")) for n in names}
+    floats = (np.dtype(np.float32), np.dtype(np.float64))
+    n = None
+    if "tris" in h:
+        shape, dtype = h["tris"]
+        if len(shape) != 3 or shape[1:] != (3, 3) or dtype not in floats:
+            raise LoadError(f"The loader returned malformed triangles ({shape}, {dtype}).")
+        n, cap = shape[0], _max_tris()
+        if n > cap:
+            raise LoadError(f"The loader returned {n:,} triangles, more than the {cap:,} termcad takes in.")
+    if "colors" in h:
+        shape, dtype = h["colors"]
+        if n is None or shape != (n, 3) or dtype != np.dtype(np.uint8):
+            raise LoadError(f"The loader returned colours that don't match the triangles ({shape}, {dtype}).")
+    if "image" in h:
+        shape, dtype = h["image"]
+        if len(shape) != 2 or dtype not in floats:
+            raise LoadError(f"The loader returned a malformed preview ({shape}, {dtype}).")
+        if shape[0] * shape[1] > IMAGE_MAX_PIXELS:
+            raise LoadError(f"The loader returned a preview of {shape[0]:,} x {shape[1]:,} pixels, "
+                            f"more than {IMAGE_MAX_PIXELS:,}.")
+
+
 def _spawn(outdir: str) -> subprocess.Popen:
     kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
     if sys.platform == "win32":
@@ -260,8 +349,9 @@ def _spawn(outdir: str) -> subprocess.Popen:
 
 
 def _child_sys_path() -> list[str]:
-    """The parent's sys.path for the child, minus '' and the working directory (`python -m termcad`
-    adds it), plus the folder termcad itself is imported from, so the child can always import it."""
+    """The parent's sys.path for the child, minus '' and the working directory (`python -m
+    termcad.cli`, `python -c ...` or an interactive interpreter put them there), plus the folder termcad
+    itself is imported from, so the child can always import it."""
     import termcad
     cwd = os.path.realpath(os.getcwd())
     home = os.path.dirname(os.path.dirname(os.path.realpath(termcad.__file__)))
@@ -283,20 +373,20 @@ def load_isolated(path, cancel: threading.Event | None = None, mem_limit: int | 
                   stop_grace: float = STOP_GRACE, child_grace: float = CHILD_STOP_GRACE) -> Model:
     path = Path(path).expanduser()
     limit = int(mem_limit or default_mem_limit())
-    polite = path.suffix.lower() in POLITE_SUFFIXES and stop_grace > 0
+    polite = POLITE_STOP and path.suffix.lower() in POLITE_SUFFIXES and stop_grace > 0
     too_slow = f"Stopped: loading took longer than {timeout:g} s."
     outdir = tempfile.mkdtemp(prefix="termcad-load-")
     start = time.monotonic()
     peak = 0
-    proc = None
+    proc = ps = None
     stop_at = None          # when the child was asked to stop after the timeout
-    detached = False        # a cancel handed the child (and its folder) to _stop_later
+    detached = False        # the child (and its folder) was handed to _stop_later
     stats = {"peak_child_rss": 0, "seconds": 0.0, "outcome": ""}
     result_file = os.path.join(outdir, "result.pkl")
     try:
         with open(os.path.join(outdir, "spec.json"), "w", encoding="utf-8") as f:
             json.dump({"target": _target, "path": str(path), "sys_path": _child_sys_path(),
-                       "opts": dict(opts or {}), "child_grace": float(child_grace),
+                       "opts": dict(opts or {}), "child_grace": float(child_grace), "mem_limit": limit,
                        "parent": [os.getpid(), psutil.Process().create_time()]}, f)
         proc = _spawn(outdir)
         stats["pid"] = proc.pid
@@ -318,14 +408,9 @@ def load_isolated(path, cancel: threading.Event | None = None, mem_limit: int | 
             now = time.monotonic()
             if cancel is not None and cancel.is_set():
                 stats["outcome"] = "cancelled"
-                if polite:
-                    stopping.request_stop(outdir)
-                    left = stop_grace if stop_at is None else max(0.0, stop_at + stop_grace - now)
-                    _stop_later(proc, ps, outdir, limit, left)
-                    detached = True
-                else:
+                if not polite:
                     _kill_tree(proc)
-                raise LoadError("Load cancelled.")
+                raise LoadError("Load cancelled.")       # a polite child is handed over in `finally`
             if stop_at is None and now - start > timeout:
                 stats["outcome"] = "timeout"
                 if not polite:
@@ -345,6 +430,9 @@ def load_isolated(path, cancel: threading.Event | None = None, mem_limit: int | 
         if code != 0 or not os.path.exists(result_file):
             stats["outcome"] = "crashed"
             raise LoadError(f"The loader crashed (exit code {code}).")
+        if os.path.getsize(result_file) > RESULT_MAX_BYTES:
+            stats["outcome"] = "error"
+            raise LoadError(f"The loader's result is too large (over {_fmt(RESULT_MAX_BYTES)}).")
         with open(result_file, "rb") as f:
             (kind, payload), child_peak = pickle.load(f)
         peak = max(peak, child_peak)
@@ -356,13 +444,25 @@ def load_isolated(path, cancel: threading.Event | None = None, mem_limit: int | 
             stats["outcome"] = "confirm"
             raise ConfirmNeeded(*payload)
         model, meta = payload
-        for name in meta:
+        names = [n for n in ARRAYS if n in meta]    # never a file name chosen by the child
+        try:
+            _check_arrays(outdir, names)
+        except LoadError:
+            stats["outcome"] = "error"
+            raise
+        for name in names:
             setattr(model, name, np.load(os.path.join(outdir, name + ".npy"), allow_pickle=False))
         stats["outcome"] = "ok"
         return model
     finally:
         if not detached and proc is not None and proc.poll() is None:
-            _kill_tree(proc)
+            if polite:      # e.g. KeyboardInterrupt (Ctrl+C in the CLI): let SolidWorks clean up too
+                stopping.request_stop(outdir)
+                left = stop_grace if stop_at is None else max(0.0, stop_at + stop_grace - time.monotonic())
+                _stop_later(proc, ps, outdir, limit, left)
+                detached = True
+            else:
+                _kill_tree(proc)
         stats["peak_child_rss"] = peak
         stats["seconds"] = time.monotonic() - start
         last_stats.clear()

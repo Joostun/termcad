@@ -8,13 +8,14 @@ import threading
 import time
 from pathlib import Path
 
+import numpy as np
 import psutil
 import pytest
 
 from termcad import cli, sandbox
 from termcad.types import LoadError
 from tests.sandbox_targets_A import EVIL
-from tests.test_mesh import mesh, model, write_3mf
+from tests.test_mesh import TRI, mesh, model, write_3mf
 
 T = "tests.sandbox_targets_A:"
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,6 +47,12 @@ def child_pid(p, timeout=15):
     f = Path(str(p) + ".pid")
     assert wait_for(lambda: f.exists() and f.read_text(), timeout), "loader child never started"
     return int(f.read_text())
+
+
+@pytest.fixture
+def polite(monkeypatch):
+    """The polite stop is for SolidWorks, which only runs on Windows; force it here."""
+    monkeypatch.setattr(sandbox, "POLITE_STOP", True)
 
 
 @pytest.fixture
@@ -94,9 +101,21 @@ def assert_clean(*texts):
         assert not CONTROL.search(t), repr(t)
 
 
-def test_print_cleans_file_name_in_errors(tmp_path, capsys):
+# Windows refuses file names with control characters (1-31): there, files that must exist get plain
+# names (their contents still carry the escapes) and names are tested on paths that don't exist.
+NAMES_OK = sys.platform != "win32"
+
+
+def evil_name(stem, suffix):
+    return f"{stem}{EVIL if NAMES_OK else ''}{suffix}"
+
+
+@pytest.mark.parametrize("exists", [False, pytest.param(True, marks=pytest.mark.skipif(
+    not NAMES_OK, reason="Windows refuses control characters in file names"))])
+def test_print_cleans_file_name_in_errors(tmp_path, capsys, exists):
     p = tmp_path / f"bad{EVIL}.stl"
-    p.write_bytes(b"not an stl at all")
+    if exists:
+        p.write_bytes(b"not an stl at all")
     assert cli.main([str(p), "--print", "--size", "30x10"]) == 1
     out, err = capsys.readouterr()
     assert "pwn" in err and "evil" in err
@@ -107,7 +126,7 @@ def test_print_cleans_note_and_loader_errors(tmp_path, capsys, monkeypatch):
     real = sandbox.load
     target = {"t": T + "evil_model"}
     monkeypatch.setattr(sandbox, "load", lambda path, **kw: real(path, _target=target["t"], **kw))
-    p = small_3mf(tmp_path / f"a{EVIL}.3mf")
+    p = small_3mf(tmp_path / evil_name("a", ".3mf"))
     assert cli.main([str(p), "--print", "--size", "30x10"]) == 0
     out, err = capsys.readouterr()
     assert "note" in err and "pwn" in err
@@ -123,7 +142,7 @@ def test_print_cleans_unexpected_errors(tmp_path, capsys, monkeypatch):
     def boom(path, **kw):
         raise ValueError(f"weird {EVIL}")
     monkeypatch.setattr(sandbox, "load", boom)
-    p = small_3mf(tmp_path / f"a{EVIL}.3mf")
+    p = small_3mf(tmp_path / evil_name("a", ".3mf"))
     assert cli.main([str(p), "--print"]) == 1
     out, err = capsys.readouterr()
     assert "ValueError" in err and "weird" in err
@@ -134,18 +153,18 @@ def test_export_cleans_names_and_warnings(tmp_path, capsys, monkeypatch):
     real = sandbox.load_isolated
     monkeypatch.setattr(sandbox, "load_isolated",
                         lambda path, **kw: real(path, **{**kw, "_target": T + "evil_export"}))
-    src = tmp_path / f"p{EVIL}.sldprt"
+    src = tmp_path / evil_name("p", ".sldprt")
     src.write_bytes(b"junk")
     assert cli.main(["export", str(src)]) == 0
     out, err = capsys.readouterr()
     assert "Wrote" in out and "warn" in err
     assert_clean(out, err)
-    for args in (["export", str(src)],                                 # exists
-                 ["export", str(tmp_path / f"m{EVIL}.sldprt")],        # no such file
-                 ["export", str(tmp_path / f"m{EVIL}.stl")]):          # wrong kind
+    for args, quoted in ((["export", str(src)], NAMES_OK),                         # exists
+                         (["export", str(tmp_path / f"m{EVIL}.sldprt")], True),    # no such file
+                         (["export", str(tmp_path / f"m{EVIL}.stl")], True)):      # wrong kind
         assert cli.main(args) == 1
         out, err = capsys.readouterr()
-        assert "pwn" in err
+        assert ("pwn" in err) == quoted
         assert_clean(out, err)
 
 
@@ -157,7 +176,7 @@ def test_default_grace_periods():
     assert sig["stop_grace"].default == 10.0 and sig["child_grace"].default == 30.0
 
 
-def test_cancel_returns_at_once_polite_child_cleans_up(tmp_path, tmpd):
+def test_cancel_returns_at_once_polite_child_cleans_up(tmp_path, tmpd, polite):
     p = tmp_path / "x.sldprt"
     ev, box = threading.Event(), {}
     cancel_when_started(p, ev, box)
@@ -169,7 +188,7 @@ def test_cancel_returns_at_once_polite_child_cleans_up(tmp_path, tmpd):
     assert wait_for(lambda: no_folders(tmpd), 5)
 
 
-def test_cancel_stubborn_child_killed_after_grace(tmp_path, tmpd):
+def test_cancel_stubborn_child_killed_after_grace(tmp_path, tmpd, polite):
     p = tmp_path / "x.sldasm"
     ev, box = threading.Event(), {}
     cancel_when_started(p, ev, box)
@@ -196,7 +215,7 @@ def test_cancel_non_solidworks_killed_at_once(tmp_path, tmpd):
     assert no_folders(tmpd)
 
 
-def test_timeout_polite_child_cleans_up_before_error(tmp_path, tmpd):
+def test_timeout_polite_child_cleans_up_before_error(tmp_path, tmpd, polite):
     p = tmp_path / "x.sldprt"
     t = time.monotonic()
     with pytest.raises(LoadError, match=r"took longer than 1 s"):
@@ -207,7 +226,7 @@ def test_timeout_polite_child_cleans_up_before_error(tmp_path, tmpd):
     assert no_folders(tmpd)
 
 
-def test_timeout_stubborn_child_killed_after_grace(tmp_path, tmpd):
+def test_timeout_stubborn_child_killed_after_grace(tmp_path, tmpd, polite):
     p = tmp_path / "x.sldprt"
     t = time.monotonic()
     with pytest.raises(LoadError, match=r"took longer than 1 s"):
@@ -227,7 +246,7 @@ def test_timeout_non_solidworks_killed_at_once(tmp_path, tmpd):
     assert not alive(child_pid(p))
 
 
-def test_child_exits_on_its_own_after_stop(tmp_path, tmpd):
+def test_child_exits_on_its_own_after_stop(tmp_path, tmpd, polite):
     """The parent waits long, the child's own watchdog ends it child_grace after the stop request."""
     p = tmp_path / "x.sldprt"
     ev, box = threading.Event(), {}
@@ -273,6 +292,7 @@ from pathlib import Path
 from termcad import sandbox
 from termcad.types import LoadError
 tempfile.tempdir = sys.argv[2]
+sandbox.POLITE_STOP = True
 p = Path(sys.argv[1])
 ev = threading.Event()
 def go():
@@ -302,3 +322,126 @@ def test_quitting_after_cancel_does_not_wait(tmp_path, tmpd, target):
     assert time.monotonic() - t < 8                            # not stop_grace (10 s) on top of start-up
     assert wait_for(lambda: not alive(pid), 8)
     assert wait_for(lambda: no_folders(tmpd), 5)
+
+
+# ---------------------------------------------------------------- review round 1: input limit (finding 1)
+
+def test_child_applies_render_limit_input(tmp_path):
+    m = sandbox.load_isolated(tmp_path / "x.3mf", _target=T + "limited")
+    assert m.tris.shape == (100, 3, 3) and m.colors.shape == (100, 3)
+    assert m.warnings == ["w0", "kept 100 of 5,000 triangles"]
+
+
+@pytest.mark.parametrize("target,match", [
+    ("unlimited", r"5,000 triangles"),
+    ("bad_dtype", r"triangles"),
+    ("bad_shape", r"triangles"),
+    ("bad_colors", r"colours"),
+    ("colors_only", r"colours"),
+    ("huge_image", r"preview"),
+])
+def test_parent_refuses_oversized_or_odd_arrays_before_loading(tmp_path, tmpd, monkeypatch, target, match):
+    from termcad import render
+    monkeypatch.setattr(render, "INPUT_MAX_TRIS", 1000, raising=False)
+    monkeypatch.setattr(sandbox, "IMAGE_MAX_PIXELS", 1_000_000)
+    loaded = []
+    real = np.load
+    monkeypatch.setattr(sandbox.np, "load", lambda *a, **k: loaded.append(a) or real(*a, **k))
+    with pytest.raises(LoadError, match=match):
+        sandbox.load_isolated(tmp_path / "x.3mf", _target=T + target)
+    assert not [a for a in loaded if str(a[0]).endswith(("tris.npy", "image.npy"))]
+    assert no_folders(tmpd)
+
+
+def test_parent_accepts_arrays_within_limits(tmp_path, monkeypatch):
+    from termcad import render
+    monkeypatch.setattr(render, "INPUT_MAX_TRIS", 5000, raising=False)
+    assert sandbox.load_isolated(tmp_path / "x.3mf", _target=T + "unlimited").tris.shape == (5000, 3, 3)
+    assert sandbox.load_isolated(tmp_path / "x.3mf", _target=T + "fine_image").image.shape == (30, 40)
+
+
+def test_parent_refuses_oversized_result_pickle(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox, "RESULT_MAX_BYTES", 100)
+    with pytest.raises(LoadError, match="too large"):
+        sandbox.load_isolated(tmp_path / "x.3mf", _target=T + "evil_model")
+
+
+def test_small_stl_in_process_is_limited_too(tmp_path, monkeypatch):
+    from termcad import render
+    from tests.test_mesh import write_binary_stl
+    p = write_binary_stl(tmp_path / "s.stl", np.tile(TRI, (50, 1, 1)))
+    monkeypatch.setattr(render, "limit_input",
+                        lambda t, c: (t[:10], None if c is None else c[:10], "kept 10"), raising=False)
+    m = sandbox.load(p)
+    assert len(m.tris) == 10 and m.warnings[-1] == "kept 10"
+
+
+# ---------------------------------------------------------------- review round 1: findings 2 and 5
+
+def test_polite_stop_only_on_windows():
+    assert sandbox.POLITE_STOP == (sys.platform == "win32")
+
+
+def test_cancel_solidworks_killed_at_once_without_solidworks(tmp_path, tmpd, monkeypatch):
+    monkeypatch.setattr(sandbox, "POLITE_STOP", False)
+    p = tmp_path / "x.sldprt"
+    ev, box = threading.Event(), {}
+    cancel_when_started(p, ev, box)
+    with pytest.raises(LoadError, match=r"^Load cancelled\.$"):
+        sandbox.load_isolated(p, cancel=ev, _target=T + "polite")
+    assert not alive(box["pid"]) and no_folders(tmpd)
+    assert not Path(str(p) + ".cleaned").exists()
+
+
+def test_orphaned_child_enforces_memory_limit_itself(tmp_path, tmpd):
+    p = tmp_path / "x.sldprt"
+    env = dict(os.environ, PYTHONPATH=str(ROOT))
+    script = PARENT.replace("child_grace=1.0", "child_grace=20.0, mem_limit=250 << 20")
+    subprocess.run([sys.executable, "-c", script, str(p), str(tmpd), T + "hog_after_stop"], cwd=ROOT, env=env,
+                   timeout=30, check=True)
+    pid = child_pid(p)
+    assert wait_for(lambda: not alive(pid), 10), "orphaned child ran past its memory limit"
+    assert not Path(str(p) + ".reached").exists()
+    assert wait_for(lambda: no_folders(tmpd), 5)
+
+
+def interrupt_when_started(p, box):
+    import _thread
+
+    def run():
+        box["pid"] = child_pid(p)
+        _thread.interrupt_main()
+    threading.Thread(target=run, daemon=True).start()
+
+
+def test_ctrl_c_takes_the_polite_path(tmp_path, tmpd, polite):
+    p = tmp_path / "x.sldasm"
+    box = {}
+    interrupt_when_started(p, box)
+    with pytest.raises(KeyboardInterrupt):
+        sandbox.load_isolated(p, _target=T + "polite", stop_grace=5)
+    assert wait_for(lambda: Path(str(p) + ".cleaned").exists(), 5)
+    assert wait_for(lambda: not alive(box["pid"]), 5)
+    assert wait_for(lambda: no_folders(tmpd), 5)
+
+
+def test_ctrl_c_kills_at_once_when_not_polite(tmp_path, tmpd, monkeypatch):
+    monkeypatch.setattr(sandbox, "POLITE_STOP", False)
+    p = tmp_path / "x.sldasm"
+    box = {}
+    interrupt_when_started(p, box)
+    with pytest.raises(KeyboardInterrupt):
+        sandbox.load_isolated(p, _target=T + "polite")
+    assert not alive(box["pid"]) and no_folders(tmpd)
+
+
+# ---------------------------------------------------------------- review round 1: finding 3
+
+def test_print_shows_warnings_cleaned(tmp_path, capsys, monkeypatch):
+    real = sandbox.load
+    monkeypatch.setattr(sandbox, "load", lambda path, **kw: real(path, _target=T + "evil_model", **kw))
+    p = small_3mf(tmp_path / "a.3mf")
+    assert cli.main([str(p), "--print", "--size", "30x10"]) == 0
+    out, err = capsys.readouterr()
+    assert "warning: warn" in err and "pwn" in err
+    assert_clean(out, err)
