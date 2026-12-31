@@ -8,6 +8,10 @@ Route 1 (Windows): an installed SolidWorks, through COM (pywin32):
   load(..., convert_big=True).
   Documents are opened silent + read-only; ones the user already had open are only read, never closed;
   ones we opened are closed without saving. Nothing ever calls Save on a document.
+  A stop request (termcad.stopping) is checked between COM calls; on a stop or any error the STL
+  preferences are restored, the documents we opened are closed and a SolidWorks we started is exited
+  (each step runs even if an earlier one fails), and a stop raises LoadError("Load cancelled.") rather
+  than falling back to route 2.
   Results are cached as .termcad files (termcad.loaders.termcad_file) keyed by the files they came from.
   Any COM failure falls back to route 2, with a warning saying what failed.
 Route 2 (all platforms): read the file directly (termcad.loaders.swfile, with caps):
@@ -42,7 +46,7 @@ from pathlib import Path
 
 import numpy as np
 
-from termcad import assembly
+from termcad import assembly, stopping
 from termcad.loaders import termcad_file as pf
 from termcad.loaders import swfile
 from termcad.types import LoadError, Model, Node
@@ -120,6 +124,7 @@ def bundle(path, convert_big: bool = False, full: bool = False) -> pf.Bundle:
     full detail (it is cached, and drawing applies the budget); full only changes the direct route."""
     path = Path(path)
     swfile.check_file_size(path)
+    stopping.check()
     reason = ""
     if sys.platform == "win32":
         try:
@@ -127,6 +132,8 @@ def bundle(path, convert_big: bool = False, full: bool = False) -> pf.Bundle:
         except ConfirmNeeded:
             raise
         except Exception as e:   # anything goes wrong with COM: fall back to reading the file
+            if stopping.stop_requested():
+                raise LoadError("Load cancelled.") from None
             reason = f"SolidWorks export failed: {_why(e)}"
     b = _direct_bundle(path, reason, full)
     if reason:
@@ -606,24 +613,35 @@ class _Com:
         return self.wc.VARIANT(self.pythoncom.VT_DISPATCH, None)
 
 
+def _quietly(fn, *args) -> None:
+    """A clean-up call that must not stop the other clean-up steps or hide the error being raised."""
+    try:
+        fn(*args)
+    except Exception:
+        pass
+
+
 @contextmanager
 def _solidworks():
-    """The running SolidWorks, or a new hidden one that is exited afterwards."""
+    """The running SolidWorks, or a new hidden one that is exited afterwards (also on a stop or error;
+    one that was already running is never exited)."""
     com = _Com()
     com.pythoncom.CoInitialize()
     try:
         try:
             app, started = com.wc.GetActiveObject("SldWorks.Application"), False
         except Exception:
+            stopping.check()
             app, started = com.wc.DispatchEx("SldWorks.Application"), True
-            app.Visible = False
         try:
+            if started:
+                app.Visible = False
             yield app, com
         finally:
             if started:
-                app.ExitApp()
+                _quietly(app.ExitApp)
     finally:
-        com.pythoncom.CoUninitialize()
+        _quietly(com.pythoncom.CoUninitialize)
 
 
 @contextmanager
@@ -631,6 +649,7 @@ def _opened(app, com: _Com, path: Path):
     """The document, opened silent + read-only unless the user already has it open. Only a document
     opened here is closed afterwards (CloseDoc never saves); an open one is only read."""
     src = str(path.resolve())
+    stopping.check()
     doc = app.GetOpenDocumentByName(src)
     opened = doc is None
     if opened:
@@ -643,7 +662,7 @@ def _opened(app, com: _Com, path: Path):
         yield doc
     finally:
         if opened:
-            app.CloseDoc(doc.GetTitle())
+            _quietly(lambda: app.CloseDoc(doc.GetTitle()))
 
 
 @contextmanager
@@ -657,10 +676,10 @@ def _stl_prefs(app):
             app.SetUserPreferenceToggle(k, v)
         app.SetUserPreferenceIntegerValue(SW_STL_UNITS, SW_MM)
         yield
-    finally:
+    finally:                                    # every one, even if another fails
         for k, v in old_toggles.items():
-            app.SetUserPreferenceToggle(k, v)
-        app.SetUserPreferenceIntegerValue(SW_STL_UNITS, old_units)
+            _quietly(app.SetUserPreferenceToggle, k, v)
+        _quietly(app.SetUserPreferenceIntegerValue, SW_STL_UNITS, old_units)
 
 
 def _export_doc(com: _Com, doc, name: str) -> np.ndarray:
@@ -668,6 +687,7 @@ def _export_doc(com: _Com, doc, name: str) -> np.ndarray:
     its own file name), written into a fresh folder in the cache, read back, folder removed."""
     base = cache_dir() / "export"
     base.mkdir(parents=True, exist_ok=True)
+    stopping.check()
     with tempfile.TemporaryDirectory(prefix="termcad-", dir=base) as tmp:
         out = Path(tmp) / ((re.sub(r"[^\w.-]+", "_", name) or "part") + ".stl")
         errors, warnings = com.byref_int(), com.byref_int()
@@ -684,6 +704,7 @@ def _com_bundle(path: Path, convert_big: bool) -> pf.Bundle:
     is_asm = path.suffix.lower() == ".sldasm"
     with _solidworks() as (app, com):
         with _opened(app, com, path) as doc:
+            stopping.check()
             if is_asm:
                 n = component_count(doc)
                 if n > BIG_ASSEMBLY and not convert_big:
@@ -760,6 +781,7 @@ def _sub_features(feat, depth: int, budget: list) -> list[Node]:
         return out
     sub = feat.GetFirstSubFeature()
     while sub is not None and budget[0] > 0:
+        stopping.check()
         budget[0] -= 1
         node = _feature_node(sub)
         if node is not None:
@@ -776,6 +798,7 @@ def feature_tree(doc) -> list[Node]:
     feats = []
     f = doc.FirstFeature()
     while f is not None and len(feats) < MAX_FEATURES:
+        stopping.check()
         feats.append(f)
         f = f.GetNextFeature()
     budget = [MAX_FEATURES]
@@ -803,6 +826,7 @@ def _com_part(app, com: _Com, doc, path: Path) -> pf.Bundle:
     try:
         tree = feature_tree(doc)
     except Exception as e:
+        stopping.check()
         tree = None
         warnings.append(f"Could not read the feature tree through SolidWorks ({_why(e)}); "
                         "showing the file's own list")
@@ -886,6 +910,7 @@ class _Walk:
             raise LoadError(f"assembly is nested more than {assembly.MAX_DEPTH} levels deep.")
         out = []
         for comp in comps:
+            stopping.check()
             if self.count >= assembly.MAX_COMPONENTS:
                 self.skipped += 1
                 continue
@@ -979,9 +1004,11 @@ def _com_assembly(app, com: _Com, doc, path: Path) -> pf.Bundle:
         with _stl_prefs(app):
             for key, comp in w.need.items():
                 part = w.parts[key]
+                stopping.check()
                 try:
                     tris = _part_tris(app, com, comp, part)
                 except Exception as e:
+                    stopping.check()            # a stop is not a failed part
                     failed.append(f"{assembly.base_name(part.file) or part.name} ({_why(e)})")
                     continue
                 if not len(tris):

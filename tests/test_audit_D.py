@@ -179,3 +179,162 @@ def test_fit_file_limit_remaps_tree_ranges():
     untouched = pf.Bundle("y", meshes=[("p", t)], instances=[(0, np.eye(4))])
     sw.fit_file_limit(untouched, limit=1000)
     assert untouched.meshes[0][1] is t and not untouched.warnings
+
+
+# ---------------------------------------------------------------- 8b: stopping and cleaning up (fake COM only)
+
+import threading                                                           # noqa: E402
+
+from termcad import stopping                                               # noqa: E402
+from termcad.types import LoadError                                        # noqa: E402
+from tests.test_solidworks import FakeFeature, chain, check_never_saved, part_features   # noqa: E402,F401
+
+
+@pytest.fixture
+def stop():
+    ev = threading.Event()
+    stopping.install(event=ev)
+    yield ev
+    stopping.uninstall()
+
+
+def stop_after(app, method: str, ev, n: int = 1):
+    """Make app.<method> (or a document method, "doc:SaveAs") request a stop on its n-th call."""
+    calls = [0]
+
+    def wrap(fn):
+        def inner(*a, **kw):
+            r = fn(*a, **kw)
+            calls[0] += 1
+            if calls[0] == n:
+                ev.set()
+            return r
+        return inner
+
+    if method.startswith("doc:"):
+        for d in app.docs.values():
+            setattr(d, method[4:], wrap(getattr(d, method[4:])))
+    else:
+        setattr(app, method, wrap(getattr(app, method)))
+
+
+def cleaned_up(app, cache, *, ours: set[str], exited: bool):
+    assert app.prefs == FakeSW().prefs                                     # STL preferences restored
+    closed = [c[1] for c in app.calls if c[0] == "CloseDoc"]
+    assert sorted(closed) == sorted(ours)                                  # exactly the documents we opened
+    assert app.names().count("ExitApp") == (1 if exited else 0)
+    if exited:
+        assert app.names()[-1] == "ExitApp"
+    check_never_saved(app, cache)
+
+
+def test_stop_mid_assembly_cleans_up_our_instance(fake_com, tmp_path, stop):
+    app = fake_com.app
+    src = fake_assembly(app, tmp_path, n_bolts=3)
+    stop_after(app, "doc:SaveAs", stop)                                    # the first part export asks to stop
+    with pytest.raises(LoadError, match="Load cancelled"):
+        sw.load(src)                                                       # no fallback to the file itself
+    assert [c[0] for c in app.calls].count("SaveAs") == 1                  # nothing exported after the stop
+    cleaned_up(app, fake_com.cache, ours={"top.SLDASM"}, exited=True)
+    assert not (fake_com.cache / f"{sw.cache_key(src, f'v{sw.CACHE_VERSION}')}.termcad").exists()
+
+
+def test_stop_mid_assembly_leaves_the_users_solidworks_and_documents(fake_com, tmp_path, stop):
+    fake_com.running = FakeSW()
+    app = fake_com.running
+    src = fake_assembly(app, tmp_path)
+    app.already_open = {str(src.resolve())}                               # the user has the assembly open
+    stop_after(app, "doc:SaveAs", stop, n=2)
+    with pytest.raises(LoadError, match="Load cancelled"):
+        sw.load(src)
+    assert not fake_com.created
+    cleaned_up(app, fake_com.cache, ours=set(), exited=False)
+
+
+def test_stop_while_opening_a_lightweight_part_closes_it(fake_com, tmp_path, stop):
+    app = fake_com.app
+    src = fake_assembly(app, tmp_path)
+    original = app.OpenDoc6
+
+    def open_then_stop(name, *a):
+        doc = original(name, *a)
+        if name.lower().endswith(".sldprt"):
+            stop.set()
+        return doc
+    app.OpenDoc6 = open_then_stop
+    with pytest.raises(LoadError, match="Load cancelled"):
+        sw.load(src)
+    cleaned_up(app, fake_com.cache, ours={"top.SLDASM", "plate.SLDPRT"}, exited=True)
+
+
+def test_stop_during_feature_walk(fake_com, stop):
+    feats = part_features()
+    fake_com.app.add(fake_com.src, features=feats)
+    original = feats[3].GetNextFeature
+    feats[3].GetNextFeature = lambda: (stop.set(), original())[1]
+    with pytest.raises(LoadError, match="Load cancelled"):
+        sw.load(fake_com.src)
+    assert "SaveAs" not in fake_com.app.names()
+    cleaned_up(fake_com.app, fake_com.cache, ours={"part.sldprt"}, exited=True)
+
+
+def test_stop_before_start_does_not_start_solidworks(fake_com, stop):
+    fake_com.app.add(fake_com.src, features=part_features())
+    stop.set()
+    with pytest.raises(LoadError, match="Load cancelled"):
+        sw.load(fake_com.src)
+    assert not fake_com.created and not fake_com.app.calls
+
+
+def test_exception_setting_prefs_restores_closes_and_exits(fake_com, tmp_path):
+    app = fake_com.app
+    src = fake_assembly(app, tmp_path)
+
+    def broken(k, v):
+        raise OSError("preference call failed")
+    app.SetUserPreferenceIntegerValue = broken                             # after the toggles were changed
+    original = app.SetUserPreferenceToggle
+    restore_fails = [True]
+
+    def toggle(k, v):                                                      # and one restore fails too
+        if k == sw.SW_STL_BINARY and v is False and restore_fails[0]:
+            restore_fails[0] = False
+            raise OSError("restore failed")
+        original(k, v)
+    app.SetUserPreferenceToggle = toggle
+    with pytest.raises(LoadError, match="preference call failed"):        # the fake file has no fallback
+        sw.load(src)
+    want = {k: v for k, v in FakeSW().prefs.items() if k != sw.SW_STL_BINARY}
+    assert {k: v for k, v in app.prefs.items() if k != sw.SW_STL_BINARY} == want   # ...every other pref restored
+    assert sorted(c[1] for c in app.calls if c[0] == "CloseDoc") == ["top.SLDASM"]
+    assert app.names()[-1] == "ExitApp"
+
+
+def test_exception_closing_still_exits(fake_com, tmp_path):
+    app = fake_com.app
+    app.add(fake_com.src, features=part_features())
+    original = app.CloseDoc
+
+    def close(title):
+        original(title)
+        raise OSError("CloseDoc failed")
+    app.CloseDoc = close
+    sw.load(fake_com.src)                                                  # the export itself worked
+    assert app.names() == ["OpenDoc6", "SaveAs", "CloseDoc", "ExitApp"]
+
+
+def test_exception_hiding_new_instance_still_exits(fake_com, tmp_path):
+    p = b.write(tmp_path / "real.sldprt", b.record(sw.KEYWORDS, b.keywords(['<Feature id="2" Name="Front Plane" Type="Plane"/>'])),
+                b.record("PreviewPNG", __import__("tests.test_solidworks", fromlist=["png_bytes"]).png_bytes()))
+
+    class Stubborn(FakeSW):
+        def __setattr__(self, k, v):
+            if k == "Visible" and getattr(self, "ready", False):
+                raise OSError("cannot hide")
+            super().__setattr__(k, v)
+    fake_com.app = Stubborn()
+    fake_com.app.ready = True
+    fake_com.app.add(p)
+    m = sw.load(p)
+    assert "cannot hide" in m.warnings[0]
+    assert fake_com.app.names() == ["ExitApp"]
