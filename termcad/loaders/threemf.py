@@ -9,6 +9,9 @@ Colours, one per triangle. Highest priority first:
   2. a per-triangle material: pid / p1 into basematerials or colorgroup;
   3. the object's or part's extruder from Metadata/model_settings.config;
   4. the object's own pid / pindex material.
+Bambu / OrcaSlicer parts whose model_settings.config subtype is a modifier, negative part, support
+blocker or support enforcer are not drawn (they are slicer settings volumes, not printed shapes); the
+number skipped is reported in Model.warnings.
 Extruder k gets filament_colour[k - 1] from Metadata/project_settings.config, or BODY_PALETTE when the
 file names no filament colours. Extruder colours (3) and paint (1) are only used when the file has
 filament colours or uses at least two extruders, so a plain one-filament project isn't given a made-up
@@ -32,6 +35,8 @@ from termcad.types import LoadError, Model
 
 MAX_TRIS = 10_000_000  # after expanding components; guards against tiny files that multiply out
 MAX_COPIES = 100_000   # object placements after expanding components, empty objects included
+SKIP_SUBTYPES = {"modifier_part": "modifier", "negative_part": "negative part",
+                 "support_blocker": "support blocker", "support_enforcer": "support enforcer"}
 
 CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
 PROD = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
@@ -97,7 +102,8 @@ def _load(path: Path, zf: zipfile.ZipFile) -> Model:
 
     out: list[np.ndarray] = []
     bodies: list[tuple[dict, int | None]] = []  # per emitted body: (its object, extruder or None)
-    obj_ext, part_ext = _extruders(zf, files)
+    obj_ext, part_ext, part_skip = _extruders(zf, files)
+    skipped: dict[str, int] = {}
     counts: dict = {}
 
     def count(pt: _Part, oid: str, stack: tuple) -> tuple[int, int]:
@@ -136,6 +142,10 @@ def _load(path: Path, zf: zipfile.ZipFile) -> Model:
             ext = part_ext.get((top, comp)) if comp is not None else None
             bodies.append((obj, ext if ext is not None else obj_ext.get(top)))
         for cpath, cid, cm in obj["comps"]:
+            if not stack and (oid, cid) in part_skip:       # a slicer modifier / negative / support volume
+                kind = part_skip[(oid, cid)]
+                skipped[kind] = skipped.get(kind, 0) + 1
+                continue
             emit(part(cpath, pt.name), cid, cm @ m, stack + (key,), top, comp if stack else cid)
 
     rootpart = part(root, root)
@@ -168,9 +178,17 @@ def _load(path: Path, zf: zipfile.ZipFile) -> Model:
     tris = tris[ok]
     if colors is not None:
         colors = colors[ok]
+    warnings = []
+    if skipped:
+        n = sum(skipped.values())
+        kinds = ", ".join(f"{v} {k}{'s' if v > 1 else ''}" for k, v in sorted(skipped.items()))
+        warnings.append(f"{n} slicer part{'s' if n > 1 else ''} not drawn ({kinds})")
     if len(tris) == 0:
+        if skipped:
+            raise LoadError(f"{name}: nothing to draw: every part is a slicer modifier, negative part or "
+                            f"support volume ({warnings[0]}).")
         raise LoadError(f"{name}: contains no triangles.")
-    return Model(path=path, tris=tris, note=note, colors=colors)
+    return Model(path=path, tris=tris, note=note, colors=colors, warnings=warnings)
 
 
 def _body_colors(bodies: list[tuple[dict, int | None]], filaments: list) -> list[np.ndarray | None]:
@@ -223,17 +241,19 @@ def _extruder(value) -> int | None:
     return k if 1 <= k <= MAX_EXTRUDER else None     # 0 = "default": inherit
 
 
-def _extruders(zf: zipfile.ZipFile, files: dict[str, str]) -> tuple[dict, dict]:
-    """Bambu / Orca Metadata/model_settings.config: ({object id: extruder}, {(object id, part id): extruder}).
-    A part id is the object's first-level component id in the model. Missing or broken: empty."""
+def _extruders(zf: zipfile.ZipFile, files: dict[str, str]) -> tuple[dict, dict, dict]:
+    """Bambu / Orca Metadata/model_settings.config: ({object id: extruder}, {(object id, part id): extruder},
+    {(object id, part id): kind of part not to draw}). A part id is the object's first-level component id
+    in the model; its subtype is normal_part (drawn), modifier_part, negative_part, support_blocker or
+    support_enforcer. Missing or broken: empty."""
     data = _read_config(zf, files, "Metadata/model_settings.config")
-    objs, parts = {}, {}
+    objs, parts, skip = {}, {}, {}
     if not data:
-        return objs, parts
+        return objs, parts, skip
     try:
         root = ET.fromstring(data)
     except ET.ParseError:
-        return objs, parts
+        return objs, parts, skip
 
     def ext_of(el):
         for md in el.findall("metadata"):
@@ -250,9 +270,14 @@ def _extruders(zf: zipfile.ZipFile, files: dict[str, str]) -> tuple[dict, dict]:
             objs[oid] = e
         for p in obj.findall("part"):
             pe = ext_of(p)
-            if p.get("id") is not None and pe is not None:
+            if p.get("id") is None:
+                continue
+            if pe is not None:
                 parts[(oid, p.get("id"))] = pe
-    return objs, parts
+            kind = SKIP_SUBTYPES.get((p.get("subtype") or "").strip().lower())
+            if kind is not None:
+                skip[(oid, p.get("id"))] = kind
+    return objs, parts, skip
 
 
 def _filaments(zf: zipfile.ZipFile, files: dict[str, str]) -> list[tuple[int, int, int]]:

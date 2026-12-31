@@ -1,11 +1,13 @@
-"""Lane C (3MF) audit items: 3b component expansion cap."""
+"""Lane C (3MF) audit items: 3b component expansion cap, 6 slicer part subtypes."""
+import json
 import time
 
+import numpy as np
 import pytest
 
 from termcad.loaders import threemf
 from termcad.types import LoadError
-from tests.test_mesh import mesh, model, write_3mf
+from tests.test_mesh import TRI, mesh, model, write_3mf
 
 
 # ---------------------------------------------------------------- 3b: component copies cap
@@ -43,3 +45,50 @@ def test_copies_cap_boundary_and_existing_caps(tmp_path):
            '<build><item objectid="1"/></build>')
     with pytest.raises(LoadError, match="component cycle"):
         threemf.load(write_3mf(tmp_path / "cyc.3mf", {"3D/3dmodel.model": model(cyc)}))
+
+
+# ---------------------------------------------------------------- 6: slicer part subtypes
+
+def _bambu(tmp_path, subtypes, filament=("#FF0000", "#00FF00", "#0000FF"), name="s.3mf"):
+    """One object (id 10) with one part per subtype; part k (object k) has k triangles and extruder k."""
+    objs, comps, cfg = [], [], ['<?xml version="1.0"?><config><object id="10">'
+                                '<metadata key="extruder" value="1"/>']
+    for k, sub in enumerate(subtypes, 1):
+        objs.append(f'<object id="{k}" type="model">{mesh(np.repeat(TRI[:1], k, axis=0) + k)}</object>')
+        comps.append(f'<component p:path="/3D/Objects/o.model" objectid="{k}"/>')
+        cfg.append(f'<part id="{k}" subtype="{sub}"><metadata key="extruder" value="{k}"/></part>')
+    parts = {
+        "3D/Objects/o.model": model("<resources>" + "".join(objs) + "</resources>"),
+        "3D/3dmodel.model": model('<resources><object id="10" type="model"><components>' + "".join(comps)
+                                  + '</components></object></resources><build><item objectid="10"/></build>'),
+        "Metadata/model_settings.config": "".join(cfg) + "</object></config>",
+        "Metadata/project_settings.config": json.dumps({"filament_colour": list(filament)}),
+    }
+    return threemf.load(write_3mf(tmp_path / name, parts))
+
+
+def test_slicer_volumes_are_not_drawn_and_colours_stay_aligned(tmp_path):
+    m = _bambu(tmp_path, ["normal_part", "modifier_part", "normal_part", "negative_part"])
+    # parts 1 (1 triangle, extruder 1 red) and 3 (3 triangles, extruder 3 blue) are drawn
+    assert len(m.tris) == 4 and m.colors.shape == (4, 3)
+    assert m.colors.tolist() == [[255, 0, 0]] + [[0, 0, 255]] * 3
+    np.testing.assert_allclose(m.tris[0], TRI[0] + 1)
+    np.testing.assert_allclose(m.tris[1:], np.repeat(TRI[:1], 3, axis=0) + 3)
+    assert m.warnings == ["2 slicer parts not drawn (1 modifier, 1 negative part)"]
+
+
+def test_support_volumes_skipped_and_counted(tmp_path):
+    m = _bambu(tmp_path, ["support_blocker", "normal_part", "support_enforcer", "support_enforcer"])
+    assert len(m.tris) == 2 and (m.colors == (0, 255, 0)).all()
+    assert m.warnings == ["3 slicer parts not drawn (1 support blocker, 2 support enforcers)"]
+
+
+def test_normal_parts_only_has_no_warning(tmp_path):
+    m = _bambu(tmp_path, ["normal_part", "normal_part"])
+    assert len(m.tris) == 3 and m.warnings == []
+
+
+def test_every_part_skipped_is_a_clear_error(tmp_path):
+    with pytest.raises(LoadError, match=r"nothing to draw: every part is a slicer modifier.*"
+                                         r"2 slicer parts not drawn \(1 modifier, 1 negative part\)"):
+        _bambu(tmp_path, ["modifier_part", "negative_part"])
