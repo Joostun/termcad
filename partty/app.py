@@ -171,7 +171,7 @@ def frame_to_strips(frame) -> list[Strip]:
                     if k[:3].tolist() != [255, 255, 255]:  # white = the terminal's own text colour
                         fg = "rgb({},{},{})".format(*k[:3].tolist())
                     i = 3
-                if frame.bg is not None:
+                if frame.bg is not None and k[i:i + 3].any():  # black = the terminal's own background
                     bg = "rgb({},{},{})".format(*k[i:i + 3].tolist())
                 st = styles[kb] = Style(color=fg, bgcolor=bg)
             segs.append(Segment(line[a:b], st))
@@ -202,14 +202,15 @@ class PathSuggester(Suggester):
         return next((f"{cmd} {n}" for n in names if n.startswith(arg) and n != arg), None)
 
 
-def complete_path(arg: str, prefix: str) -> str | None:
+def path_matches(arg: str) -> tuple[str, str, list[str]]:
+    """(folder part, typed name part, matching entries: folders with '/', supported files)."""
     cut = max(arg.rfind("/"), arg.rfind("\\") if os.name == "nt" else -1) + 1
     head, tail = arg[:cut], arg[cut:]
     folder = Path(os.path.expanduser(head)) if head else Path(".")
     try:
         entries = sorted(folder.iterdir(), key=lambda p: p.name.lower())
     except OSError:
-        return None
+        return head, tail, []
     hidden = tail.startswith(".")
     names = [
         p.name + ("/" if p.is_dir() else "")
@@ -217,10 +218,15 @@ def complete_path(arg: str, prefix: str) -> str | None:
         if p.name.startswith(tail) and (hidden or not p.name.startswith("."))
         and (p.is_dir() or p.suffix.lower() in EXTENSIONS)
     ]
+    return head, tail, names
+
+
+def complete_path(arg: str, prefix: str) -> str | None:
+    """Complete as far as all matches agree (like a shell); several matches are listed, not guessed."""
+    head, tail, names = path_matches(arg)
     if not names:
         return None
-    common = os.path.commonprefix(names)
-    best = common if len(common) > len(tail) else names[0]
+    best = names[0] if len(names) == 1 else os.path.commonprefix(names)
     return None if best == tail else prefix + head + best
 
 
@@ -279,6 +285,13 @@ class Prompt(Input):
             self.value = self._suggestion
             self.cursor_position = len(self.value)
 
+    def on_mount(self) -> None:
+        self.cursor_blink = False  # a blinking cursor would write to the terminal while idle
+
+    def _on_paste(self, event: events.Paste) -> None:
+        if self.value == "/":  # pressed / and then dropped a file: the path replaces the lone /
+            self.value = ""  # Input's own _on_paste then inserts the text (Textual calls each class's handler)
+
     def action_leave(self) -> None:
         self.value = ""
         self.app.query_one(View).focus()
@@ -311,6 +324,12 @@ class View(Widget, can_focus=True):
         self.app.request_render()
 
     def on_key(self, event: events.Key) -> None:
+        focused = self.screen.focused
+        if isinstance(focused, Prompt):  # keys that were queued behind "/" belong to the prompt
+            focused.post_message(events.Key(event.key, event.character))
+            event.stop()
+            event.prevent_default()
+            return
         if self.app.handle_view_key(event.key, event.character):
             event.stop()
             event.prevent_default()
@@ -513,7 +532,7 @@ class Partty(App):
             self.browse(1 if char == "]" else -1)
         elif char == "/":
             prompt = self.query_one(Prompt)
-            prompt.focus()
+            self.screen.set_focus(prompt)  # now, so keys queued behind "/" are passed on to the prompt
             prompt.value = "/"
             prompt.cursor_position = 1
         elif char == "?":
@@ -552,7 +571,6 @@ class Partty(App):
                 self.say(f"{path}: no {', '.join(EXTENSIONS)} files in this folder", error=True)
                 return
             path = files[0]
-        self.current = path
         self.generation += 1
         self.say(f"loading {path.name} …")
         self._load(path, self.generation)
@@ -566,6 +584,8 @@ class Partty(App):
                 pts = model.tris.reshape(-1, 3)
                 bbox = (pts.min(axis=0), pts.max(axis=0)) if len(pts) else None
                 scene = render.Scene(model.tris, model.colors)
+                if scene.n == 0:
+                    raise LoadError(f"{path.name}: every triangle has zero area; nothing to draw.")
             elif model.image is None:
                 raise LoadError(f"{path.name}: nothing to show in this file.")
         except LoadError as e:
@@ -583,6 +603,9 @@ class Partty(App):
         if gen != self.generation:
             return  # a newer file was opened meanwhile
         self.model, self.scene, self.bbox = model, scene, bbox
+        self.current = model.path  # [ and ] browse the folder of the part on screen, not of a failed load
+        c = self.camera
+        c.zoom, c.pan_x, c.pan_y = 1.0, 0.0, 0.0  # a new part starts fitted; turn and style carry over
         self.message, self.error = model.note, False
         if not self.message and model.colors is not None and not self.no_color:
             self.message = "has colours: m or /style color"
@@ -610,6 +633,12 @@ class Partty(App):
         if matches:
             w = max(map(len, matches)) + 3
             listing.update(Text("\n").join(Text.assemble((c.ljust(w), KEY), (COMMANDS[c], DESC)) for c in matches))
+        elif v.startswith("/open ") and v[6:]:
+            names = path_matches(v[6:].lstrip())[2]
+            if len(names) > 1:  # ambiguous: show the candidates instead of guessing one
+                more = f"   … {len(names) - 8} more" if len(names) > 8 else ""
+                listing.update(Text("   ".join(names[:8]) + more, DESC))
+                matches = names
         listing.display = bool(matches)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
@@ -624,6 +653,8 @@ class Partty(App):
         self.open_text(event.text)
 
     def run_command(self, text: str) -> None:
+        if text == "/":
+            return  # a lone slash is not a path to the filesystem root
         cmd, _, arg = text.partition(" ")
         arg = arg.strip()
         if cmd not in (*COMMANDS, "/exit", "/q"):

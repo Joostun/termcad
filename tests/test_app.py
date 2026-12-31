@@ -359,3 +359,75 @@ async def test_slash_lists_matching_commands(fr):
         await pilot.press("escape")
         await pilot.pause()
         assert not listing.display
+
+
+async def test_keys_in_same_read_as_slash_go_to_prompt(fr):
+    app = Partty("part.stl")
+    async with app.run_test(size=(80, 24)) as pilot:
+        await settle(app, pilot)
+        style, cam = app.style, (app.camera.pan_x, app.camera.pan_y)
+        for ch in "/view top":                           # one burst, like tmux send-keys or a text expander
+            key = {"/": "slash", " ": "space"}.get(ch, ch)
+            app.post_message(events.Key(key, ch))
+        await pilot.pause()
+        await pilot.pause()
+        assert app.query_one(Prompt).value == "/view top"
+        assert app.style == style and (app.camera.pan_x, app.camera.pan_y) == cam   # m/s/w... not taken as view keys
+        await pilot.press("enter")
+        await pilot.pause()
+        assert (app.camera.yaw, app.camera.pitch) == (0, 90)
+
+
+async def test_lone_slash_and_slash_then_drop(fr, tmp_path):
+    app = Partty("part.stl")
+    async with app.run_test(size=(80, 24)) as pilot:
+        await settle(app, pilot)
+        app.run_command("/")
+        assert app.message == "" and app.current == Path("part.stl")
+        await pilot.press("slash")
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+        prompt.post_message(events.Paste(f"'{tmp_path}/cu be.stl'"))
+        await pilot.pause()
+        assert prompt.value == f"'{tmp_path}/cu be.stl'"
+        await pilot.press("enter")
+        await settle(app, pilot)
+        assert app.model.path == tmp_path / "cu be.stl"
+
+
+async def test_browse_uses_part_on_screen_after_failed_open(fr, tmp_path):
+    for n in ("a.stl", "b.stl"):
+        (tmp_path / n).write_bytes(b"")
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "bad.stl").write_bytes(b"")
+    (other / "zzz.stl").write_bytes(b"")
+    app = Partty(tmp_path / "a.stl")
+    async with app.run_test(size=(80, 24)) as pilot:
+        await settle(app, pilot)
+        app.zoom_by(2)
+        app.open_path(other / "bad.stl")
+        await settle(app, pilot)
+        assert app.error and app.current == tmp_path / "a.stl"
+        assert app.camera.zoom == 2                       # failed load changes nothing
+        await pilot.press("]")
+        await settle(app, pilot)
+        assert app.model.path == tmp_path / "b.stl"
+        assert app.camera.zoom == 1.0                     # a new part starts fitted
+
+
+async def test_ambiguous_path_completion_lists_candidates(fr, tmp_path):
+    for n in ("OrcaA.3mf", "OrcaB.3mf", "Other.stl"):
+        (tmp_path / n).write_bytes(b"")
+    from partty.app import PathSuggester
+    s = PathSuggester()
+    assert await s.get_suggestion(f"/open {tmp_path}/Or") == f"/open {tmp_path}/Orca"   # common prefix only
+    assert await s.get_suggestion(f"/open {tmp_path}/Orca") is None
+    app = Partty("part.stl")
+    async with app.run_test(size=(80, 24)) as pilot:
+        await settle(app, pilot)
+        prompt = app.query_one(Prompt)
+        prompt.value = f"/open {tmp_path}/Orca"
+        await pilot.pause()
+        shown = str(app.query_one(CommandList).render())
+        assert "OrcaA.3mf" in shown and "OrcaB.3mf" in shown and "Other" not in shown

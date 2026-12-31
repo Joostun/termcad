@@ -368,3 +368,11 @@ def test_stl_has_no_colours(tmp_path):
     p = tmp_path / "a.stl"
     write_binary_stl(p, TRI)
     assert stl.load(p).colors is None
+
+
+def test_zip_renamed_to_stl_says_so(tmp_path):
+    p = write_3mf(tmp_path / "x.3mf", {"3D/3dmodel.model": model(f'<resources><object id="1">{mesh()}</object></resources>')})
+    q = tmp_path / "x.stl"
+    q.write_bytes(p.read_bytes())
+    with pytest.raises(LoadError, match="ZIP archive.*rename it to .3mf"):
+        stl.load(q)

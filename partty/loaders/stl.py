@@ -20,6 +20,8 @@ def load(path) -> Model:
     count = int.from_bytes(data[80:84], "little") if size >= 84 else -1
     expected = 84 + 50 * count
 
+    if data[:4] == b"PK\x03\x04":
+        raise LoadError(f"{name}: this is a ZIP archive, not an STL. If it is a 3MF, rename it to .3mf.")
     if size == expected:
         tris = _binary(data, count)
     elif _looks_ascii(data):

@@ -24,7 +24,7 @@ def ansi(frame, plain: bool) -> str:
             code = ""
             if frame.fg is not None:
                 code += "38;2;{};{};{}".format(*frame.fg[r, c].tolist())
-            if frame.bg is not None:
+            if frame.bg is not None and frame.bg[r, c].any():  # black = the terminal's own background
                 code += (";" if code else "") + "48;2;{};{};{}".format(*frame.bg[r, c].tolist())
             if code != last:
                 parts.append(f"\x1b[0;{code}m")
@@ -80,6 +80,8 @@ def main(argv: list[str] | None = None) -> int:
         yaw, pitch = VIEWS[a.view]
         cam = Camera(yaw=yaw, pitch=pitch)
         source = render.Scene(model.tris, model.colors) if model.tris is not None else model.image
+        if model.tris is not None and source.n == 0:
+            raise LoadError(f"{path.name}: every triangle has zero area; nothing to draw.")
         frame = render.draw(source, cam, cols, rows, a.style, axes=not a.no_axes)
     except LoadError as e:
         print(f"partty: {e}", file=sys.stderr)
