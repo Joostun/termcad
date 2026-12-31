@@ -451,3 +451,33 @@ def _ole(streams: dict[str, bytes]) -> bytes:
         ents.append(entry(nm, 2, st, len(d), right=i + 2 if i + 1 < len(names) else FREE))
     dirs = b"".join(ents).ljust(dir_secs * sec, b"\0")
     return bytes(hdr) + struct.pack("<128I", *fat) + dirs + b"".join(datas)
+
+
+# ---------------------------------------------------------------- review round 1: drawing-budget messages and ranges
+
+def boxes_bundle(copies: int):
+    from termcad.types import Node
+    box = assembly.box_tris(np.array([[0, 0, 0], [5, 5, 5.]]))
+    insts = []
+    for i in range(copies):
+        m = np.eye(4)
+        m[3, :3] = i * 10, 0, 0
+        insts.append((0, m))
+    return pf.Bundle("Boxes.SLDASM", tree=[Node("Box", kind="component", count=copies, tris=(0, 12 * copies)),
+                                           Node("Last", kind="component", tris=(12 * copies - 12, 12 * copies))],
+                     meshes=[("Box", box)], instances=insts)
+
+
+def test_budget_drops_copies_without_claiming_simplification():
+    m = pf.to_model(boxes_bundle(100), "Boxes.SLDASM", budget=1000)     # 1200 triangles of 12-triangle boxes
+    assert len(m.tris) == 996
+    assert m.warnings == ["17 components not drawn (over 1k triangle budget)"]
+    assert m.tree[0].tris == (0, 996) and "over triangle budget" in m.tree[0].details["not drawn"]
+    assert m.tree[1].tris is None and m.tree[1].details["not drawn"] == "over triangle budget"
+
+
+def test_budget_simplification_still_said():
+    t = dense(2000, 7)
+    bun = pf.Bundle("x.sldprt", meshes=[("p", t)], instances=[(0, np.eye(4))])
+    m = pf.to_model(bun, "x.sldprt", budget=1000)
+    assert len(m.tris) <= 1000 and m.warnings == ["Meshes simplified to fit the 1k triangle budget"]

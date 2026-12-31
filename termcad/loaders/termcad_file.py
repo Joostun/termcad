@@ -96,7 +96,8 @@ def to_model(b: Bundle, path, budget: int | None = None) -> Model:
         if len(over):
             keep = int(over[0])
             warnings.append(f"{len(insts) - keep:,} components not drawn (over {budget // 1000}k triangle budget)")
-        warnings.append(f"Meshes simplified to fit the {budget // 1000}k triangle budget")
+        if any(len(a) != len(c) for (_, a), c in zip(b.meshes, meshes)):
+            warnings.append(f"Meshes simplified to fit the {budget // 1000}k triangle budget")
     else:
         new_sizes = sizes
     new_sizes = new_sizes[:keep]
@@ -116,7 +117,8 @@ def to_model(b: Bundle, path, budget: int | None = None) -> Model:
             out[new_start[i]:new_end[i]] = placed[j]
     tree = b.tree
     if tree is not None:
-        _remap(tree, orig_start[:keep], orig_end[:keep], new_start, new_end, total)
+        _remap(tree, orig_start[:keep], orig_end[:keep], new_start, new_end, total,
+               int(orig_end[keep - 1]) if keep else 0)
     note = b.note
     if not len(out):
         if b.image is not None:
@@ -125,19 +127,31 @@ def to_model(b: Bundle, path, budget: int | None = None) -> Model:
     return Model(path, tris=out, note=note, tree=tree, warnings=warnings)
 
 
-def _remap(nodes, os_, oe, ns, ne, total):
-    """Tree ranges index the original combined mesh; move them to the (maybe simplified) one."""
+def _remap(nodes, os_, oe, ns, ne, total, drawn_to: int | None = None):
+    """Tree ranges index the original combined mesh; move them to the (maybe simplified) one.
+    drawn_to: where, in the original mesh, the drawn copies end (the copies after it were dropped to
+    fit the budget); a range past it is cut back, or removed, and its row says what was not drawn."""
+    drawn_to = total if drawn_to is None else drawn_to
     same = len(os_) == len(ns) and np.array_equal(os_, ns) and np.array_equal(oe, ne)
     for n in nodes:
         if n.tris is not None:
             s, e = n.tris
             if not (0 <= s < e <= total):
                 n.tris = None
-            elif not same:
-                i0 = int(np.searchsorted(os_, s, "left"))
-                i1 = int(np.searchsorted(oe, e, "right")) - 1
-                n.tris = (int(ns[i0]), int(ne[i1])) if i0 <= i1 and i0 < len(ns) else None
-        _remap(n.children, os_, oe, ns, ne, total)
+            else:
+                if e > drawn_to:
+                    why = "over triangle budget" if s >= drawn_to else "some copies (over triangle budget)"
+                    old = n.details.get("not drawn")
+                    n.details["not drawn"] = f"{old}, {why}" if old else why
+                if s >= drawn_to:
+                    n.tris = None
+                elif same:
+                    n.tris = (s, min(e, drawn_to))
+                else:
+                    i0 = int(np.searchsorted(os_, s, "left"))
+                    i1 = int(np.searchsorted(oe, e, "right")) - 1
+                    n.tris = (int(ns[i0]), int(ne[i1])) if i0 <= i1 and i0 < len(ns) else None
+        _remap(n.children, os_, oe, ns, ne, total, drawn_to)
 
 
 # ---------------------------------------------------------------- writing
