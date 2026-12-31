@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "partty"
+version = "0.1.0"
+description = "Interactive ASCII CAD viewer for the terminal (STL, 3MF, SolidWorks)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.24",
+    "textual>=0.60",
+    "pillow>=10",
+    "olefile>=0.46",
+    "pywin32>=306; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+[project.scripts]
+partty = "partty.cli:main"
+
+[tool.setuptools]
+packages = ["partty", "partty.loaders"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
