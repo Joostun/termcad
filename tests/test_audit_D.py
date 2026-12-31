@@ -497,3 +497,16 @@ def test_small_assembly_view_has_no_simplification_warning(tmp_path):
     p = b.write(tmp_path / "s.sldasm", b.record(sw.COMPONENT_TREE, b.component_tree(models, "1")))
     m = sw.load(p)
     assert len(m.tris) == 100 and not [w for w in m.warnings if "simplified" in w]
+
+
+def test_fit_file_limit_updates_triangles_per_copy(tmp_path, monkeypatch):
+    import re
+    src, _ = big_direct_asm(tmp_path)
+    full = sw.bundle(src, full=True)
+    assert [n.details["geometry"] for n in full.tree] == [f"a.stl ({BIG} triangles per copy)",
+                                                          f"c.stl ({BIG} triangles per copy)"]
+    sw.fit_file_limit(full, limit=100_000)
+    sizes = {name: len(t) for name, t in full.meshes}
+    for n in full.tree:
+        per = int(re.search(r"\((\d+) triangles per copy\)", n.details["geometry"]).group(1))
+        assert per == sizes[n.name.split("-")[0]] < BIG and n.tris[1] - n.tris[0] == per * n.count

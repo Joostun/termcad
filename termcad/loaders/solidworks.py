@@ -1038,6 +1038,18 @@ def _com_assembly(app, com: _Com, doc, path: Path) -> pf.Bundle:
 
 # ---------------------------------------------------------------- termcad export (runs in the sandbox child)
 
+_PER_COPY = re.compile(r"\(\d[\d,]* triangles per copy\)")
+
+
+def _fix_per_copy(nodes) -> None:
+    """After simplifying, the tree's '(N triangles per copy)' details follow the (remapped) ranges."""
+    for n in nodes:
+        g = n.details.get("geometry")
+        if g and n.tris is not None and n.count >= 1 and _PER_COPY.search(g):
+            n.details["geometry"] = _PER_COPY.sub(f"({(n.tris[1] - n.tris[0]) // n.count} triangles per copy)", g)
+        _fix_per_copy(n.children)
+
+
 def fit_file_limit(b: pf.Bundle, limit: int | None = None) -> None:
     """Simplify the bundle's meshes (in place, with a warning) if together they hold more triangles than
     a .termcad file may (termcad_file.MAX_MESH_TRIS); otherwise leave every triangle as it is."""
@@ -1057,6 +1069,7 @@ def fit_file_limit(b: pf.Bundle, limit: int | None = None) -> None:
                 for name, t in b.meshes]
     if b.tree is not None:          # tree ranges index the combined mesh: move them to the smaller one
         pf._remap(b.tree, old_start, old_end, *ranges(), int(old_end[-1]) if len(old_end) else 0)
+        _fix_per_copy(b.tree)
     b.warnings.append(f"Meshes simplified from {total:,} to {sum(len(t) for _, t in b.meshes):,} triangles "
                       f"(a .termcad file holds at most {limit:,})")
 
