@@ -1,4 +1,6 @@
-"""Command line: `partty [file or folder]` opens the viewer; `--print` draws one frame to stdout."""
+"""Command line: `partty [file or folder]` opens the viewer; `--print` draws one frame to stdout;
+`partty export FILE.sldasm [-o OUT.partty] [--force] [--yes]` writes a .partty (a file named "export" opens
+as ./export)."""
 from __future__ import annotations
 
 import argparse
@@ -34,11 +36,101 @@ def ansi(frame, plain: bool) -> str:
     return "\n".join(out)
 
 
+def export_main(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(prog="partty export",
+                                description="Save a SolidWorks part or assembly as a .partty file (meshes, "
+                                            "placements and tree in one zip) that opens on any computer.")
+    p.add_argument("path", help=".sldprt or .sldasm file")
+    p.add_argument("-o", "--output", help="output file (default: next to the source, with .partty)")
+    p.add_argument("--force", action="store_true", help="overwrite the output if it exists")
+    p.add_argument("--yes", action="store_true", help="convert big assemblies without asking")
+    a = p.parse_args(argv)
+    src = Path(a.path).expanduser()
+    if src.suffix.lower() not in (".sldprt", ".sldasm"):
+        print(f"partty: {src.name}: export reads .sldprt or .sldasm files.", file=sys.stderr)
+        return 1
+    if not src.is_file():
+        print(f"partty: {src}: no such file.", file=sys.stderr)
+        return 1
+    out = Path(a.output).expanduser() if a.output else src.with_suffix(".partty")
+    if out.suffix.lower() != ".partty":
+        out = out.with_name(out.name + ".partty")
+    if out.resolve() == src.resolve():
+        print(f"partty: refusing to overwrite the source file {src.name}.", file=sys.stderr)
+        return 1
+    if out.exists() and not a.force:
+        print(f"partty: {out} already exists (use --force to overwrite).", file=sys.stderr)
+        return 1
+    if out.is_dir():
+        print(f"partty: {out} is a folder.", file=sys.stderr)
+        return 1
+    return _export(src, out, a.yes)
+
+
+def _export(src: Path, out: Path, yes: bool) -> int:
+    import json
+    import tempfile
+    import time
+
+    from partty import sandbox
+    from partty.loaders.solidworks import ConfirmNeeded
+
+    timeout = sandbox.SW_TIMEOUT if sys.platform == "win32" else 120.0
+    try:
+        fd, tmp = tempfile.mkstemp(dir=out.parent, prefix=f".{out.name}.", suffix=".tmp")
+    except OSError as e:
+        print(f"partty: cannot write to {out.parent} ({e.strerror or e}).", file=sys.stderr)
+        return 1
+    os.close(fd)
+    start = time.monotonic()
+    try:
+        convert_big = yes
+        while True:
+            try:
+                m = sandbox.load_isolated(src, timeout=timeout, _target="partty.loaders.solidworks:export_target",
+                                          opts={"out": tmp, "convert_big": convert_big})
+                break
+            except ConfirmNeeded as e:
+                if convert_big or not sys.stdin.isatty():
+                    print(f"partty: {e} Run again with --yes to convert it.", file=sys.stderr)
+                    return 1
+                if input(f"{e} [y/N] ").strip().lower() not in ("y", "yes"):
+                    return 1
+                convert_big = True
+        os.replace(tmp, out)
+    except LoadError as e:
+        print(f"partty: {e}", file=sys.stderr)
+        return 1
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    info = json.loads(m.note)
+    if info["source"] == "solidworks":
+        how = "meshes from SolidWorks"
+    elif info["meshes"] and src.suffix.lower() == ".sldprt":
+        how = "read from the file itself, no SolidWorks: the display mesh saved in it (experimental)"
+    elif info["meshes"]:
+        how = ("read from the file itself, no SolidWorks: components are boxes, neighbouring STL/3MF meshes "
+               "or the display meshes saved in neighbouring .SLDPRT files")
+    else:
+        how = "read from the file itself, no SolidWorks: tree and flat preview only, no 3D geometry"
+    size = out.stat().st_size
+    print(f"Wrote {out} ({size / 1024:,.0f} KB: {info['meshes']} mesh{'es' * (info['meshes'] != 1)}, "
+          f"{info['instances']} placed, {info['triangles']:,} triangles; {how}) "
+          f"in {time.monotonic() - start:.1f} s")
+    for w in m.warnings:
+        print(f"  warning: {w}", file=sys.stderr)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "export":
+        return export_main(argv[1:])
     from partty.app import VIEWS, supported_files
 
     p = argparse.ArgumentParser(prog="partty", description="View CAD parts in the terminal: braille HD, ASCII art or colour blocks.")
-    p.add_argument("path", nargs="?", help="file (.stl .3mf .sldprt .sldasm) or folder")
+    p.add_argument("path", nargs="?", help="file (.stl .3mf .sldprt .sldasm .partty) or folder; `partty export FILE` writes a .partty")
     p.add_argument("--print", action="store_true", help="draw one frame to stdout and exit")
     p.add_argument("--style", help="hd (default: braille, fine detail), ascii, code or blocks")
     p.add_argument("--colors", metavar="MODE",

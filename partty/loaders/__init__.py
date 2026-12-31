@@ -7,11 +7,13 @@ from pathlib import Path
 
 from partty.types import LoadError, Model
 
-EXTENSIONS = (".stl", ".3mf", ".sldprt", ".sldasm")
+EXTENSIONS = (".stl", ".3mf", ".sldprt", ".sldasm", ".partty")
 MAX_FILE_BYTES = 2 * 1024 ** 3   # any file bigger than this is refused before it is read
 
 
-def load(path) -> Model:
+def load(path, convert_big: bool = False) -> Model:
+    """convert_big: SolidWorks only (Windows + SolidWorks): convert an assembly of more than
+    solidworks.BIG_ASSEMBLY components instead of raising solidworks.ConfirmNeeded."""
     path = Path(path).expanduser()
     ext = path.suffix.lower()
     if ext not in EXTENSIONS:
@@ -29,8 +31,11 @@ def load(path) -> Model:
             from partty.loaders.stl import load as _load
         elif ext == ".3mf":
             from partty.loaders.threemf import load as _load
+        elif ext == ".partty":
+            from partty.loaders.partty_file import load as _load
         else:
-            from partty.loaders.solidworks import load as _load
+            from partty.loaders.solidworks import load as _sw
+            return _sw(path, convert_big=convert_big)
         return _load(path)
     except LoadError:
         raise

@@ -9,7 +9,9 @@ Rules
   which never holds more than TOTAL_TRIS triangles.
 - Geometry of a part: an .stl or .3mf with the same name beside the assembly (case-insensitive, the
   "^Assembly" suffix of virtual parts stripped, or the stem of the part's recorded file path), loaded
-  through the normal loaders; otherwise a 12-triangle box from its recorded bounding box (approx=True).
+  through the normal loaders; else the display mesh saved in the part's own .SLDPRT beside the assembly
+  (matched by the recorded file name; partty.loaders.swtess, experimental); otherwise a 12-triangle box
+  from its recorded bounding box (approx=True).
 - Budget: every visible copy is first reserved a box (12 triangles). The rest of the budget is shared
   between parts that have a mesh file, in proportion to (number of copies x bounding-box surface area),
   i.e. roughly to how much of the screen they cover. Parts are processed smallest share first and any
@@ -206,6 +208,8 @@ def base_name(name: str) -> str:
 
 
 def find_mesh(part: PartDef, folder: Path | None, listing: dict | None) -> Path | None:
+    """Neighbour STL/3MF (an exact export) by part or file name; else the part's own .SLDPRT beside the
+    assembly (matched by the recorded file name only), whose saved display mesh is used."""
     if folder is None or listing is None:
         return None
     for cand in (part.name, base_name(part.name), base_name(part.file) if part.file else ""):
@@ -213,6 +217,8 @@ def find_mesh(part: PartDef, folder: Path | None, listing: dict | None) -> Path 
             hit = listing.get(cand.lower())
             if hit is not None:
                 return hit
+    if part.file and re.search(r"\.sldprt$", part.file, re.I):
+        return listing.get("sldprt:" + base_name(part.file).lower())
     return None
 
 
@@ -224,7 +230,9 @@ def _listing(folder: Path | None) -> dict | None:
         for i, p in enumerate(folder.iterdir()):
             if i >= MAX_DIR_ENTRIES:
                 break
-            if p.suffix.lower() in MESH_EXTS and p.is_file():
+            if p.suffix.lower() == ".sldprt" and p.is_file():
+                out["sldprt:" + p.stem.lower()] = p
+            elif p.suffix.lower() in MESH_EXTS and p.is_file():
                 key = p.stem.lower()
                 if key not in out or p.suffix.lower() == ".3mf":   # prefer 3MF (colours) over STL
                     out[key] = p
@@ -239,13 +247,17 @@ def _load_mesh(path: Path) -> np.ndarray:
         raise LoadError(f"circular reference: {' → '.join(p.name for p in _LOADING + [path])}")
     _LOADING.append(path)
     try:
-        from partty.loaders import load
-        m = load(path)
+        if path.suffix.lower() == ".sldprt":       # display mesh, in the part's own (Y-up) coordinates
+            from partty.loaders.solidworks import display_mesh
+            tris = display_mesh(path)
+        else:
+            from partty.loaders import load
+            tris = load(path).tris
     finally:
         _LOADING.pop()
-    if m.tris is None or len(m.tris) == 0:
+    if tris is None or len(tris) == 0:
         raise LoadError(f"{path.name}: no triangles")
-    return np.asarray(m.tris, dtype=np.float64).reshape(-1, 3, 3)
+    return np.asarray(tris, dtype=np.float64).reshape(-1, 3, 3)
 
 
 # ---------------------------------------------------------------- build
@@ -255,8 +267,12 @@ def _fmt(v) -> str:
 
 
 def build(top: AsmDef, parts: dict[str, PartDef], asms: dict[str, AsmDef], path: Path,
-          folder: Path | None = None, budget: int = TOTAL_TRIS) -> Model:
-    """Expand, plan the triangle budget, load + simplify each needed part once, emit."""
+          folder: Path | None = None, budget: int = TOTAL_TRIS, collect: dict | None = None) -> Model:
+    """Expand, plan the triangle budget, load + simplify each needed part once, emit.
+
+    collect, if given, receives "geom" {part key: triangles in part coordinates, as drawn} and
+    "instances" [(part key, 4x4 world transform, start, stop)] for every drawn copy, in output order
+    (used by the .partty export)."""
     path = Path(path)
     ctx = _Ctx(parts, asms)
     groups = _expand(top, np.eye(4), "", ctx, [])
@@ -352,10 +368,18 @@ def build(top: AsmDef, parts: dict[str, PartDef], asms: dict[str, AsmDef], path:
                 elif id(inst) in drawn:
                     t = geom[inst.part.key]
                     out[pos:pos + len(t)] = transform(t, inst.world)
+                    if collect is not None:
+                        collect.setdefault("instances", []).append((inst.part.key, inst.world, pos, pos + len(t)))
                     pos += len(t)
                 inst.span = (start, pos) if pos > start else None
 
     emit(groups)
+    if collect is not None:
+        collect.setdefault("instances", [])
+        used = {i[0] for i in collect["instances"]}
+        collect["geom"] = {k: g for k, g in geom.items() if k in used}
+        collect["origin"] = {k: (mesh_file[k].name if how.get(k) == "mesh" else "box from bounding box")
+                             for k in used}
     tree = _nodes(groups, how, mesh_file, dropped)
     approx = any(h != "mesh" for h in how.values())
     n_comp = len(insts)
@@ -383,7 +407,10 @@ def _nodes(groups, how, mesh_file, dropped) -> list[Node]:
             if p.file:
                 d["file"] = re.split(r"[\\/]", p.file)[-1]
             if h == "mesh":
-                d["geometry"] = f"{mesh_file[k].name} ({_n_tris(first)} triangles per copy)"
+                src = mesh_file[k].name
+                if mesh_file[k].suffix.lower() == ".sldprt":
+                    src = f"display mesh saved in {src} (approximate)"
+                d["geometry"] = f"{src} ({_n_tris(first)} triangles per copy)"
             elif h == "budget box":
                 d["geometry"] = "box from bounding box (approximate; mesh skipped, over triangle budget)"
             elif h == "box":

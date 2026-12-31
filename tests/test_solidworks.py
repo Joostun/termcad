@@ -121,13 +121,15 @@ def real_samples():
 def test_real_samples(path):
     m = sw.load(path)
     assert m.tree                                       # every sample has a readable tree
-    if m.image is not None:                             # parts, and assemblies with nothing to draw
+    if m.image is not None:                             # assemblies with nothing to draw
+        assert path.suffix.lower() == ".sldasm"
         assert m.image.ndim == 2 and min(m.image.shape) > 20
         assert 0 < np.isnan(m.image).mean() < 1
-    else:
-        assert path.suffix.lower() == ".sldasm"
+    elif path.suffix.lower() == ".sldasm":
         assert len(m.tris) % 12 == 0 and all(n.kind == "component" for n in m.tree)
         assert "Components are approximate boxes from their bounding boxes" in m.warnings
+    else:                                               # parts: the display mesh saved in the file
+        assert len(m.tris) > 0 and m.note == sw.DISPLAY_NOTE
     if path.suffix.lower() == ".sldprt":
         assert all(n.kind in ("feature", "sketch") for n in m.tree)
         assert m.tree[0].name in ("Front Plane", "Front")
@@ -333,37 +335,135 @@ def test_merge_stls_empty_folder(tmp_path):
 
 # ---------------------------------------------------------------- COM route with a fake SolidWorks
 
+def com_matrix(tx=0.0, ty=0.0, tz=0.0, rot=None):
+    """Transform2.ArrayData: 9 rotation, 3 translation (metres), scale, 3 unused."""
+    r = np.eye(3) if rot is None else np.asarray(rot, float)
+    return list(r.reshape(9)) + [tx, ty, tz, 1.0, 0.0, 0.0, 0.0]
+
+
+class FakeFeature:
+    def __init__(self, name, typ, suppressed=False, subs=(), broken=False):
+        self.Name, self.typ, self.suppressed, self.subs, self.broken = name, typ, suppressed, list(subs), broken
+        self.next = self.next_sub = None
+        for a, b2 in zip(self.subs, self.subs[1:]):
+            a.next_sub = b2
+
+    def GetTypeName2(self):
+        if self.broken:
+            raise OSError("COM call failed")
+        return self.typ
+
+    def IsSuppressed2(self, opts, names):
+        assert opts == sw.SW_THIS_CONFIGURATION
+        return (self.suppressed,)
+
+    def GetNextFeature(self):
+        return self.next
+
+    def GetFirstSubFeature(self):
+        return self.subs[0] if self.subs else None
+
+    def GetNextSubFeature(self):
+        return self.next_sub
+
+
+def chain(feats):
+    for a, b2 in zip(feats, feats[1:]):
+        a.next = b2
+    return feats
+
+
+class FakeComp:
+    def __init__(self, name, path, m=None, suppressed=False, visible=True, children=(), resolved=True, config="Default"):
+        self.Name2, self.path, self.suppressed = name, str(path), suppressed
+        self.Visible = 1 if visible else 0
+        self.Transform2 = types.SimpleNamespace(ArrayData=tuple(m or com_matrix()))
+        self.children, self.resolved, self.ReferencedConfiguration = list(children), resolved, config
+        self.app = None
+
+    def IsSuppressed(self):
+        return self.suppressed
+
+    def GetPathName(self):
+        return self.path
+
+    def GetChildren(self):
+        return tuple(self.children)
+
+    def GetModelDoc2(self):
+        return self.app.docs[self.path] if self.resolved and not self.suppressed else None
+
+
 class FakeDoc:
-    def __init__(self, app, title):
-        self.app, self.title = app, title
+    def __init__(self, app, path, tris=None, features=(), comps=()):
+        self.app, self.path = app, str(path)
+        self.title = Path(path).name
+        self.tris = [TRI] if tris is None else tris
+        self.features, self.comps = chain(list(features)), list(comps)
         self.Extension = self
+        self.ConfigurationManager = types.SimpleNamespace(ActiveConfiguration=types.SimpleNamespace(Name="Default"))
 
     def GetTitle(self):
         return self.title
 
     def SaveAs(self, out, version, options, export_data, errors, warnings):
-        self.app.calls.append(("SaveAs", options, dict(self.app.prefs)))
-        stem = Path(out).with_suffix("")
-        binary_stl(f"{stem}-1.stl", [TRI])             # one STL per component, like an assembly
-        binary_stl(f"{stem}-2.stl", [TRI])
+        self.app.calls.append(("SaveAs", self.title, options, dict(self.app.prefs), str(out)))
+        if self.app.fail_export:
+            return False
+        binary_stl(out, self.tris)
         return True
+
+    def Save(self, *a):
+        self.app.calls.append(("Save", self.title))
+
+    Save3 = Save
+
+    def FirstFeature(self):
+        if self.app.fail_features:
+            raise OSError("feature walk failed")
+        return self.features[0] if self.features else None
+
+    def GetComponents(self, top_only):
+        if top_only:
+            return tuple(self.comps)
+        out, todo = [], list(self.comps)
+        while todo:
+            c = todo.pop()
+            out.append(c)
+            todo += c.children
+        return tuple(out)
+
+    def GetComponentCount(self, top_only):
+        return len(self.GetComponents(top_only))
 
 
 class FakeSW:
-    def __init__(self, already_open=False):
+    def __init__(self, already_open=()):
         self.prefs = {sw.SW_STL_BINARY: False, sw.SW_STL_SHOW_INFO: True, sw.SW_STL_ONE_FILE: False,
-                      sw.SW_STL_UNITS: 3}
-        self.calls = []
-        self.doc = FakeDoc(self, "part.sldprt")
-        self.already_open = already_open
+                      sw.SW_STL_DONT_TRANSLATE: False, sw.SW_STL_UNITS: 3}
+        self.calls, self.docs = [], {}
+        self.already_open = {str(Path(p).resolve()) for p in already_open}
         self.Visible = True
+        self.fail_export = self.fail_features = False
+
+    def add(self, path, **kw):
+        path = Path(path).resolve()
+        self.docs[str(path)] = FakeDoc(self, path, **kw)
+        for c in self._all(kw.get("comps", ())):
+            c.app = self
+        return self.docs[str(path)]
+
+    def _all(self, comps):
+        for c in comps:
+            yield c
+            yield from self._all(c.children)
 
     def GetOpenDocumentByName(self, name):
-        return self.doc if self.already_open else None
+        return self.docs.get(name) if name in self.already_open else None
 
     def OpenDoc6(self, name, kind, options, config, errors, warnings):
-        self.calls.append(("OpenDoc6", kind, options))
-        return self.doc
+        self.calls.append(("OpenDoc6", Path(name).name, kind, options))
+        return self.docs.get(name)
 
     def CloseDoc(self, title):
         self.calls.append(("CloseDoc", title))
@@ -380,10 +480,22 @@ class FakeSW:
     GetUserPreferenceIntegerValue = GetUserPreferenceToggle
     SetUserPreferenceIntegerValue = SetUserPreferenceToggle
 
+    def names(self):
+        return [c[0] for c in self.calls]
+
+
+def check_never_saved(app, cache):
+    """No Save of any document; every SaveAs is a silent Copy to an .stl inside the cache folder."""
+    assert not [c for c in app.calls if c[0] in ("Save", "Save3")]
+    for c in app.calls:
+        if c[0] == "SaveAs":
+            assert c[2] == sw.SW_SAVEAS_SILENT | sw.SW_SAVEAS_COPY
+            assert Path(c[4]).suffix == ".stl" and Path(c[4]).resolve().is_relative_to(cache.resolve())
+
 
 @pytest.fixture
 def fake_com(monkeypatch, tmp_path):
-    state = types.SimpleNamespace(running=None, created=[])
+    state = types.SimpleNamespace(running=None, created=[], app=FakeSW(), cache=tmp_path / "cache")
 
     def get_active(progid):
         if state.running is None:
@@ -391,8 +503,8 @@ def fake_com(monkeypatch, tmp_path):
         return state.running
 
     def dispatch_ex(progid):
-        state.created.append(FakeSW())
-        return state.created[-1]
+        state.created.append(state.app)
+        return state.app
 
     client = types.ModuleType("win32com.client")
     client.GetActiveObject, client.DispatchEx = get_active, dispatch_ex
@@ -406,56 +518,210 @@ def fake_com(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "win32com.client", client)
     monkeypatch.setitem(sys.modules, "pythoncom", pythoncom)
     monkeypatch.setattr(sw, "cache_dir", lambda: tmp_path / "cache")
+    monkeypatch.setattr(sys, "platform", "win32")
     src = tmp_path / "part.sldprt"
     src.write_bytes(b"not really solidworks")
     state.src = src
     return state
 
 
+def part_features():
+    return [FakeFeature("Comments", "CommentsFolder"), FakeFeature("Annotations", "DetailCabinet"),
+            FakeFeature("Solid Bodies", "SolidBodyFolder", subs=[FakeFeature("Body1", "Body")]),
+            FakeFeature("Lights, Cameras and Scene", "EnvFolder"), FakeFeature("Front Plane", "RefPlane"),
+            FakeFeature("Origin", "OriginProfileFeature"),
+            FakeFeature("Sketch1", "ProfileFeature"),
+            FakeFeature("Boss-Extrude1", "Extrusion", subs=[FakeFeature("Sketch1", "ProfileFeature")]),
+            FakeFeature("Sketch2", "ProfileFeature"),
+            FakeFeature("Cut-Extrude1", "Cut", suppressed=True, subs=[FakeFeature("Sketch2", "ProfileFeature")]),
+            FakeFeature("Fillet1", "Fillet"), FakeFeature("Chamfer1", "Chamfer"),
+            FakeFeature("M6 Hole1", "HoleWzd", subs=[FakeFeature("Sketch4", "ProfileFeature"),
+                                                     FakeFeature("Sketch5", "3DProfileFeature")]),
+            FakeFeature("LPattern1", "LPattern"), FakeFeature("Mirror1", "MirrorSolid"),
+            FakeFeature("My folder", "FtrFolder")]
+
+
+def test_com_part_feature_tree(fake_com):
+    fake_com.app.add(fake_com.src, features=part_features(), tris=[TRI, [[0, 0, 1], [1, 0, 1], [0, 1, 1]]])
+    m = sw.load(fake_com.src)
+    rows = [(n.name, n.kind, n.type, n.suppressed, n.details["icon"]) for n in m.tree]
+    assert rows == [
+        ("Front Plane", "feature", "RefPlane", False, "other"),
+        ("Origin", "feature", "OriginProfileFeature", False, "other"),
+        ("Boss-Extrude1", "feature", "Extrusion", False, "extrude"),
+        ("Cut-Extrude1", "feature", "Cut", True, "cut"),
+        ("Fillet1", "feature", "Fillet", False, "fillet"),
+        ("Chamfer1", "feature", "Chamfer", False, "chamfer"),
+        ("M6 Hole1", "feature", "HoleWzd", False, "hole"),
+        ("LPattern1", "feature", "LPattern", False, "pattern"),
+        ("Mirror1", "feature", "MirrorSolid", False, "pattern"),
+        ("My folder", "folder", "FtrFolder", False, "other")]
+    assert [(c.name, c.kind, c.details["icon"]) for c in m.tree[2].children] == [("Sketch1", "sketch", "sketch")]
+    assert [c.name for c in m.tree[6].children] == ["Sketch4", "Sketch5"]
+    assert m.tree[3].details["suppressed"] == "yes"
+    assert m.tris.shape == (2, 3, 3) and np.isclose(m.tris[1, :, 1], -1).all()   # SolidWorks +Z -> partty -Y
+    assert "SolidWorks" in m.note and not m.warnings
+
+
 def test_com_new_instance_is_hidden_closed_and_exited(fake_com):
-    tris = sw._load_3d(fake_com.src)
-    assert tris.shape == (2, 3, 3)                     # both component STLs merged
-    app = fake_com.created[0]
+    app = fake_com.app
+    app.add(fake_com.src, features=part_features())
+    sw.load(fake_com.src)
     assert app.Visible is False
-    names = [c[0] for c in app.calls]
-    assert names == ["OpenDoc6", "SaveAs", "CloseDoc", "ExitApp"]
-    assert app.calls[0][1:] == (sw.SW_DOC_PART, sw.SW_OPEN_SILENT | sw.SW_OPEN_READONLY)
-    _, options, prefs_during = app.calls[1]
-    assert options == sw.SW_SAVEAS_SILENT | sw.SW_SAVEAS_COPY
+    assert app.names() == ["OpenDoc6", "SaveAs", "CloseDoc", "ExitApp"]
+    assert app.calls[0][2:] == (sw.SW_DOC_PART, sw.SW_OPEN_SILENT | sw.SW_OPEN_READONLY)
+    prefs_during = app.calls[1][3]
     assert prefs_during[sw.SW_STL_BINARY] is True and prefs_during[sw.SW_STL_UNITS] == sw.SW_MM
+    assert prefs_during[sw.SW_STL_DONT_TRANSLATE] is True
     assert app.prefs == FakeSW().prefs                 # restored
+    check_never_saved(app, fake_com.cache)
 
 
 def test_com_reuses_running_instance_and_open_doc(fake_com):
-    fake_com.running = FakeSW(already_open=True)
-    sw._load_3d(fake_com.src)
+    fake_com.running = FakeSW(already_open=[fake_com.src])
+    fake_com.running.add(fake_com.src, features=part_features())
+    sw.load(fake_com.src)
     assert not fake_com.created
-    assert [c[0] for c in fake_com.running.calls] == ["SaveAs"]   # no open, close or exit
+    assert fake_com.running.names() == ["SaveAs"]      # no open, close or exit: the user's document is only read
     assert fake_com.running.prefs == FakeSW().prefs
+    check_never_saved(fake_com.running, fake_com.cache)
 
 
-def test_com_restores_prefs_and_closes_on_failure(fake_com):
+def test_com_export_failure_closes_restores_and_falls_back(fake_com, tmp_path):
+    kw = b.keywords(['<Feature id="2" Name="Front Plane" Type="Plane"/>'])
+    p = b.write(tmp_path / "real.sldprt", b.record("swXmlContents/KeyWords", kw), b.record("PreviewPNG", png_bytes()))
     fake_com.running = FakeSW()
-    fake_com.running.doc.SaveAs = lambda *a: False
-    with pytest.raises(RuntimeError, match="STL export failed"):
-        sw._load_3d(fake_com.src)
-    assert [c[0] for c in fake_com.running.calls] == ["OpenDoc6", "CloseDoc"]
+    fake_com.running.add(p, features=part_features())
+    fake_com.running.fail_export = True
+    m = sw.load(p)
+    assert fake_com.running.names() == ["OpenDoc6", "SaveAs", "CloseDoc"]
     assert fake_com.running.prefs == FakeSW().prefs
+    assert m.image is not None and [n.name for n in m.tree] == ["Front Plane"]
+    assert m.warnings[0].startswith("SolidWorks export failed: STL export failed") and "STL export failed" in m.note
+
+
+def test_com_unavailable_falls_back_with_warning(fake_com, tmp_path):
+    p = fake_new_format(tmp_path, png_bytes())
+    sys.modules["win32com.client"].DispatchEx = lambda progid: (_ for _ in ()).throw(OSError("no licence"))
+    m = sw.load(p)
+    assert m.image is not None and "no licence" in m.note and "no licence" in m.warnings[0]
+
+
+def test_com_feature_walk_failure_uses_file_list(fake_com, tmp_path):
+    kw = b.keywords(['<Feature id="2" Name="Front Plane" Type="Plane"/>'])
+    p = b.write(tmp_path / "real.sldprt", b.record("swXmlContents/KeyWords", kw))
+    fake_com.app.add(p, features=part_features())
+    fake_com.app.fail_features = True
+    m = sw.load(p)
+    assert len(m.tris) == 1 and [n.name for n in m.tree] == ["Front Plane"]
+    assert "Could not read the feature tree through SolidWorks" in m.warnings[0]
 
 
 def test_com_cache_hit_skips_com(fake_com):
-    first = sw._load_3d(fake_com.src)
-    fake_com.created.clear()
+    fake_com.app.add(fake_com.src, features=part_features())
+    first = sw.load(fake_com.src)
     sys.modules["win32com.client"].DispatchEx = None   # any COM use would now fail
-    assert np.array_equal(sw._load_3d(fake_com.src), first)
+    again = sw.load(fake_com.src)
+    assert np.array_equal(again.tris, first.tris.astype(np.float32).astype(np.float64))
+    assert [n.name for n in again.tree] == [n.name for n in first.tree] and not again.warnings
+    fake_com.src.write_bytes(b"changed")               # a changed file is converted again
+    with pytest.raises(LoadError):
+        sw.load(fake_com.src)
 
 
-def test_windows_falls_back_to_preview_with_reason(fake_com, monkeypatch, tmp_path):
-    p = fake_new_format(tmp_path, png_bytes())
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(sw, "_export_stl", lambda src, out: (_ for _ in ()).throw(RuntimeError("no licence")))
+def fake_assembly(app, tmp_path, n_bolts=2):
+    """asm: bolt-1..n (resolved), nut-1 hidden, sub-1 (bolt-9 inside, bracket-1 suppressed), plate-1 lightweight."""
+    paths = {k: tmp_path / f"{k}.SLDPRT" for k in ("bolt", "nut", "bracket", "plate")}
+    for k, pth in paths.items():
+        pth.write_bytes(b"part")
+        app.add(pth, tris=[TRI] * {"bolt": 2, "nut": 3, "bracket": 4, "plate": 5}[k])
+    sub_path = tmp_path / "sub.SLDASM"
+    sub_path.write_bytes(b"asm")
+    bolts = [FakeComp(f"bolt-{i + 1}", paths["bolt"], com_matrix(0.1 * i)) for i in range(n_bolts)]
+    rot = [[0, 1, 0], [-1, 0, 0], [0, 0, 1]]
+    sub = FakeComp("sub-1", sub_path, com_matrix(0, 0.5, 0), children=[
+        FakeComp("sub-1/bolt-9", paths["bolt"], com_matrix(0, 0.5, 0.2, rot)),
+        FakeComp("sub-1/bracket-1", paths["bracket"], suppressed=True)])
+    comps = bolts + [FakeComp("nut-1", paths["nut"], visible=False), sub,
+                     FakeComp("plate-1", paths["plate"], com_matrix(0, 0, -0.1), resolved=False)]
+    src = tmp_path / "top.SLDASM"
+    src.write_bytes(b"not really solidworks")
+    app.add(src, comps=comps)
+    return src
+
+
+def test_com_assembly_tree_and_meshes(fake_com, tmp_path):
+    app = fake_com.app
+    src = fake_assembly(app, tmp_path)
+    m = sw._load(src)                                  # SolidWorks coordinates
+    rows = [(n.name, n.count, n.type, n.suppressed, n.hidden, n.tris) for n in m.tree]
+    assert rows == [("bolt", 2, "part", False, False, (0, 4)), ("nut-1", 1, "part", False, True, None),
+                    ("sub-1", 1, "assembly", False, False, (4, 6)), ("plate-1", 1, "part", False, False, (6, 11))]
+    sub = m.tree[2]
+    assert [(c.name, c.suppressed, c.tris) for c in sub.children] == [("bolt-9", False, (4, 6)), ("bracket-1", True, None)]
+    assert np.allclose(m.tris[2:4].reshape(-1, 3).min(0), [100, 0, 0])            # bolt-2 at x = 100 mm
+    v = m.tris[4:6].reshape(-1, 3)                     # bolt-9: TRI rotated 90 deg about z (row-vector), at (0, 500, 200)
+    assert np.allclose(v.min(0), [-1, 500, 200]) and np.allclose(v.max(0), [0, 501, 200])
+    assert np.allclose(m.tris[6:].reshape(-1, 3)[:, 2], -100)
+    # each needed part exported once; lightweight plate opened from its file and closed; nothing saved
+    saved = [c[1] for c in app.calls if c[0] == "SaveAs"]
+    assert sorted(saved) == ["bolt.SLDPRT", "nut.SLDPRT", "plate.SLDPRT"]
+    assert ("OpenDoc6", "plate.SLDPRT", sw.SW_DOC_PART, sw.SW_OPEN_SILENT | sw.SW_OPEN_READONLY) in app.calls
+    assert app.names()[-3:] == ["CloseDoc", "CloseDoc", "ExitApp"]
+    assert {c[1] for c in app.calls if c[0] == "CloseDoc"} == {"plate.SLDPRT", "top.SLDASM"}
+    check_never_saved(app, fake_com.cache)
+    assert "SolidWorks" in m.note and not m.warnings
+
+
+def test_com_big_assembly_asks_first(fake_com, tmp_path):
+    app = fake_com.app
+    src = fake_assembly(app, tmp_path, n_bolts=sw.BIG_ASSEMBLY)
+    with pytest.raises(sw.ConfirmNeeded) as e:
+        sw.load(src)
+    assert e.value.count == sw.BIG_ASSEMBLY + 5 and isinstance(e.value, LoadError)
+    assert str(e.value) == f"top.SLDASM has {sw.BIG_ASSEMBLY + 5} components. Convert it through SolidWorks? " \
+                           "This can take a while."
+    assert app.names() == ["OpenDoc6", "CloseDoc", "ExitApp"]       # nothing exported, closed, exited
+    m = sw.load(src, convert_big=True)
+    assert m.tree[0].count == sw.BIG_ASSEMBLY
+    from partty.loaders import load as dispatch
+    assert len(dispatch(src, convert_big=True).tris) == len(m.tris)   # the dispatcher passes it through (cached)
+
+
+def test_com_small_assembly_does_not_ask(fake_com, tmp_path):
+    src = fake_assembly(fake_com.app, tmp_path, n_bolts=sw.BIG_ASSEMBLY - 5)
+    assert len(sw.load(src).tree) == 4
+
+
+def test_confirm_needed_pickles():
+    import pickle
+    e = pickle.loads(pickle.dumps(sw.ConfirmNeeded("x has 3 components", 3)))
+    assert isinstance(e, sw.ConfirmNeeded) and e.count == 3 and str(e) == "x has 3 components"
+
+
+def test_com_component_failure_falls_back_to_file(fake_com, tmp_path):
+    good = b.component_tree([{"id": "2", "name": "p", "bbox": BBOX},
+                             {"id": "1", "name": "a", "refs": [{"name": "p", "model": "2"}]}], "1")
+    p = b.write(tmp_path / "a.sldasm", b.record("swXmlContents/COMPINSTANCETREE", good))
+    doc = fake_com.app.add(p, comps=[])
+    doc.GetComponents = lambda top: (_ for _ in ()).throw(OSError("GetComponents failed"))
     m = sw.load(p)
-    assert m.image is not None and "no licence" in m.note
+    assert len(m.tris) == 12 and m.tree[0].name == "p-1"
+    assert "GetComponents failed" in m.warnings[0]
+    assert fake_com.app.names() == ["OpenDoc6", "CloseDoc", "ExitApp"]
+
+
+def test_com_export_round_trip(fake_com, tmp_path):
+    from partty.loaders import partty_file as pf
+    src = fake_assembly(fake_com.app, tmp_path)
+    m = sw.load(src)
+    out = tmp_path / "top.partty"
+    sw.export_target(src, str(out))
+    back = pf.load(out)
+    assert np.allclose(back.tris, m.tris, atol=1e-4)
+    assert [pf.node_dict(n) for n in back.tree] == [pf.node_dict(n) for n in m.tree]
+    assert back.warnings == m.warnings
+    assert pf.read(out).source == "solidworks" and not pf.read(out).inputs   # no local paths in an export
 
 
 def test_huge_preview_canvas_is_shrunk(tmp_path):

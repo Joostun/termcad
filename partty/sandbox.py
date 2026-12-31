@@ -15,7 +15,8 @@ folder and read back by the parent, so a 10-million-float array costs one file w
 everything else (note, tree, warnings) is a small pickle in the same folder, which is always removed.
 A child that exits without writing its result (or with a non-zero code) is reported as a crash.
 
-load(path, cancel=None) is the entry point for the app: it loads small STL files (<= INPROCESS_STL_BYTES,
+load(path, cancel=None, **opts) is the entry point for the app (opts such as convert_big=True reach the
+loader; ConfirmNeeded, with its count, crosses back from the child): it loads small STL files (<= INPROCESS_STL_BYTES,
 at most ~40k triangles, no decompression) in-process, because a child costs ~0.2-0.5 s to start, and
 everything else (SolidWorks always, 3MF always since a tiny zip can inflate to gigabytes) in a child.
 
@@ -61,16 +62,25 @@ def _fmt(n: float) -> str:
     return f"{n / GB:.1f} GB" if n >= GB else f"{n / (1 << 20):.0f} MB"
 
 
-def load(path, cancel: threading.Event | None = None, **kw) -> Model:
+ISOLATION_KW = ("mem_limit", "timeout", "_target")
+SW_TIMEOUT = 600.0          # SolidWorks through COM on Windows: starting it and converting take a while
+
+
+def load(path, cancel: threading.Event | None = None, **opts) -> Model:
+    """opts: mem_limit / timeout / _target go to load_isolated; the rest (e.g. convert_big=True) to the
+    loader, partty.loaders.load(path, **opts). A ConfirmNeeded from the child is raised again here."""
     p = Path(path).expanduser()
+    iso = {k: opts.pop(k) for k in ISOLATION_KW if k in opts}
     try:
         small_stl = p.suffix.lower() == ".stl" and p.is_file() and p.stat().st_size <= INPROCESS_STL_BYTES
     except OSError:
         small_stl = False
     if small_stl:
         from partty.loaders import load as _load
-        return _load(p)
-    return load_isolated(p, cancel=cancel, **kw)
+        return _load(p, **opts)
+    if sys.platform == "win32" and p.suffix.lower() in (".sldprt", ".sldasm"):
+        iso.setdefault("timeout", SW_TIMEOUT)
+    return load_isolated(p, cancel=cancel, opts=opts, **iso)
 
 
 # ---------------------------------------------------------------- child side
@@ -88,7 +98,7 @@ def _resolve(target: str):
 def _child_main(outdir: str, spec: dict) -> None:
     path = spec["path"]
     try:
-        model = _resolve(spec["target"])(path)
+        model = _resolve(spec["target"])(path, **spec.get("opts", {}))
         meta = {}
         for name in ARRAYS:
             a = getattr(model, name, None)
@@ -98,7 +108,11 @@ def _child_main(outdir: str, spec: dict) -> None:
                 meta[name] = True
         result = ("ok", (model, meta))
     except LoadError as e:
-        result = ("error", str(e))
+        count = getattr(e, "count", None)
+        if type(e).__name__ == "ConfirmNeeded" and isinstance(count, int):
+            result = ("confirm", (str(e), count))
+        else:
+            result = ("error", str(e))
     except MemoryError:
         result = ("error", f"{Path(path).name}: too large to load into memory.")
     except BaseException as e:   # report anything; the parent turns it into a LoadError
@@ -167,7 +181,7 @@ def _spawn(outdir: str) -> subprocess.Popen:
 
 
 def load_isolated(path, cancel: threading.Event | None = None, mem_limit: int | None = None,
-                  timeout: float = TIMEOUT, _target: str = DEFAULT_TARGET) -> Model:
+                  timeout: float = TIMEOUT, _target: str = DEFAULT_TARGET, opts: dict | None = None) -> Model:
     path = Path(path).expanduser()
     limit = int(mem_limit or default_mem_limit())
     outdir = tempfile.mkdtemp(prefix="partty-load-")
@@ -178,7 +192,8 @@ def load_isolated(path, cancel: threading.Event | None = None, mem_limit: int | 
     result_file = os.path.join(outdir, "result.pkl")
     try:
         with open(os.path.join(outdir, "spec.json"), "w", encoding="utf-8") as f:
-            json.dump({"target": _target, "path": str(path), "sys_path": [p for p in sys.path if p]}, f)
+            json.dump({"target": _target, "path": str(path), "sys_path": [p for p in sys.path if p],
+                       "opts": dict(opts or {})}, f)
         proc = _spawn(outdir)
         try:
             ps = psutil.Process(proc.pid)
@@ -216,6 +231,10 @@ def load_isolated(path, cancel: threading.Event | None = None, mem_limit: int | 
         if kind == "error":
             stats["outcome"] = "error"
             raise LoadError(payload)
+        if kind == "confirm":
+            from partty.loaders.solidworks import ConfirmNeeded
+            stats["outcome"] = "confirm"
+            raise ConfirmNeeded(*payload)
         model, meta = payload
         for name in meta:
             setattr(model, name, np.load(os.path.join(outdir, name + ".npy"), allow_pickle=False))
