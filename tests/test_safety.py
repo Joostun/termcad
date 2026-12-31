@@ -311,8 +311,8 @@ def test_sandbox_memory_limit_counts_grandchildren(tmp_path):
 def test_sandbox_timeout(tmp_path):
     t = time.perf_counter()
     with pytest.raises(LoadError, match=r"Stopped: loading took longer than 1 s\."):
-        sandbox.load_isolated(tmp_path / "x.sldprt", timeout=1.0, _target=T + "sleep")
-    assert time.perf_counter() - t < 5
+        sandbox.load_isolated(tmp_path / "x.sldprt", timeout=1.0, _target=T + "sleep", stop_grace=1.0)
+    assert time.perf_counter() - t < 5        # 1 s, then 1 s to stop when asked (SolidWorks), then killed
 
 
 def test_sandbox_cancel(tmp_path):
@@ -320,8 +320,11 @@ def test_sandbox_cancel(tmp_path):
     threading.Timer(0.5, ev.set).start()
     t = time.perf_counter()
     with pytest.raises(LoadError, match=r"^Load cancelled\.$"):
-        sandbox.load_isolated(tmp_path / "x.sldprt", cancel=ev, _target=T + "sleep")
+        sandbox.load_isolated(tmp_path / "x.sldprt", cancel=ev, _target=T + "sleep", stop_grace=0.5)
     assert time.perf_counter() - t < 3
+    deadline = time.monotonic() + 5          # a SolidWorks child is asked to stop, killed 0.5 s later
+    while _no_children() and time.monotonic() < deadline:
+        time.sleep(0.05)
     assert not _no_children()
 
 

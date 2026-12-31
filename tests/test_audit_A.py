@@ -1,0 +1,304 @@
+"""Audit lane A (loading): 3a --print through the sandbox, 5 clean CLI text, 8a polite stop on cancel/timeout."""
+import inspect
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import psutil
+import pytest
+
+from termcad import cli, sandbox
+from termcad.types import LoadError
+from tests.sandbox_targets_A import EVIL
+from tests.test_mesh import mesh, model, write_3mf
+
+T = "tests.sandbox_targets_A:"
+ROOT = Path(__file__).resolve().parent.parent
+CONTROL = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")   # anything but newline
+
+
+def small_3mf(p):
+    body = f'<resources><object id="1">{mesh()}</object></resources><build><item objectid="1"/></build>'
+    return write_3mf(p, {"3D/3dmodel.model": model(body)})
+
+
+def wait_for(cond, timeout):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return cond()
+
+
+def alive(pid):
+    try:
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.Error:
+        return False
+
+
+def child_pid(p, timeout=15):
+    f = Path(str(p) + ".pid")
+    assert wait_for(lambda: f.exists() and f.read_text(), timeout), "loader child never started"
+    return int(f.read_text())
+
+
+@pytest.fixture
+def tmpd(tmp_path, monkeypatch):
+    d = tmp_path / "tmp"
+    d.mkdir()
+    monkeypatch.setattr(sandbox.tempfile, "tempdir", str(d))
+    return d
+
+
+def no_folders(d):
+    return not list(d.glob("termcad-load-*"))
+
+
+def cancel_when_started(p, ev, box):
+    def run():
+        box["pid"] = child_pid(p)
+        box["set"] = time.monotonic()
+        ev.set()
+    threading.Thread(target=run, daemon=True).start()
+
+
+# ---------------------------------------------------------------- 3a
+
+def test_print_loads_through_the_sandbox(tmp_path, capsys):
+    p = small_3mf(tmp_path / "a.3mf")
+    sandbox.last_stats.clear()
+    assert cli.main([str(p), "--print", "--size", "30x10"]) == 0
+    assert capsys.readouterr().out.strip()
+    assert sandbox.last_stats.get("outcome") == "ok"      # parsed in the watched child, not in-process
+
+
+def test_print_passes_cancel_free_call(tmp_path, capsys, monkeypatch):
+    seen = []
+    real = sandbox.load
+    monkeypatch.setattr(sandbox, "load", lambda path, **kw: seen.append(Path(path)) or real(path, **kw))
+    p = small_3mf(tmp_path / "a.3mf")
+    assert cli.main([str(p), "--print", "--size", "30x10"]) == 0
+    assert seen == [p]
+
+
+# ---------------------------------------------------------------- 5
+
+def assert_clean(*texts):
+    for t in texts:
+        assert not CONTROL.search(t), repr(t)
+
+
+def test_print_cleans_file_name_in_errors(tmp_path, capsys):
+    p = tmp_path / f"bad{EVIL}.stl"
+    p.write_bytes(b"not an stl at all")
+    assert cli.main([str(p), "--print", "--size", "30x10"]) == 1
+    out, err = capsys.readouterr()
+    assert "pwn" in err and "evil" in err
+    assert_clean(out, err)
+
+
+def test_print_cleans_note_and_loader_errors(tmp_path, capsys, monkeypatch):
+    real = sandbox.load
+    target = {"t": T + "evil_model"}
+    monkeypatch.setattr(sandbox, "load", lambda path, **kw: real(path, _target=target["t"], **kw))
+    p = small_3mf(tmp_path / f"a{EVIL}.3mf")
+    assert cli.main([str(p), "--print", "--size", "30x10"]) == 0
+    out, err = capsys.readouterr()
+    assert "note" in err and "pwn" in err
+    assert_clean(out, err)
+    target["t"] = T + "evil_error"
+    assert cli.main([str(p), "--print", "--size", "30x10"]) == 1
+    out, err = capsys.readouterr()
+    assert "bad data" in err
+    assert_clean(out, err)
+
+
+def test_print_cleans_unexpected_errors(tmp_path, capsys, monkeypatch):
+    def boom(path, **kw):
+        raise ValueError(f"weird {EVIL}")
+    monkeypatch.setattr(sandbox, "load", boom)
+    p = small_3mf(tmp_path / f"a{EVIL}.3mf")
+    assert cli.main([str(p), "--print"]) == 1
+    out, err = capsys.readouterr()
+    assert "ValueError" in err and "weird" in err
+    assert_clean(out, err)
+
+
+def test_export_cleans_names_and_warnings(tmp_path, capsys, monkeypatch):
+    real = sandbox.load_isolated
+    monkeypatch.setattr(sandbox, "load_isolated",
+                        lambda path, **kw: real(path, **{**kw, "_target": T + "evil_export"}))
+    src = tmp_path / f"p{EVIL}.sldprt"
+    src.write_bytes(b"junk")
+    assert cli.main(["export", str(src)]) == 0
+    out, err = capsys.readouterr()
+    assert "Wrote" in out and "warn" in err
+    assert_clean(out, err)
+    for args in (["export", str(src)],                                 # exists
+                 ["export", str(tmp_path / f"m{EVIL}.sldprt")],        # no such file
+                 ["export", str(tmp_path / f"m{EVIL}.stl")]):          # wrong kind
+        assert cli.main(args) == 1
+        out, err = capsys.readouterr()
+        assert "pwn" in err
+        assert_clean(out, err)
+
+
+# ---------------------------------------------------------------- 8a
+
+def test_default_grace_periods():
+    assert sandbox.STOP_GRACE == 10.0 and sandbox.CHILD_STOP_GRACE == 30.0
+    sig = inspect.signature(sandbox.load_isolated).parameters
+    assert sig["stop_grace"].default == 10.0 and sig["child_grace"].default == 30.0
+
+
+def test_cancel_returns_at_once_polite_child_cleans_up(tmp_path, tmpd):
+    p = tmp_path / "x.sldprt"
+    ev, box = threading.Event(), {}
+    cancel_when_started(p, ev, box)
+    with pytest.raises(LoadError, match=r"^Load cancelled\.$"):
+        sandbox.load_isolated(p, cancel=ev, _target=T + "polite", stop_grace=5)
+    assert time.monotonic() - box["set"] < 0.5                 # not after the grace period
+    assert wait_for(lambda: Path(str(p) + ".cleaned").exists(), 5)
+    assert wait_for(lambda: not alive(box["pid"]), 5)
+    assert wait_for(lambda: no_folders(tmpd), 5)
+
+
+def test_cancel_stubborn_child_killed_after_grace(tmp_path, tmpd):
+    p = tmp_path / "x.sldasm"
+    ev, box = threading.Event(), {}
+    cancel_when_started(p, ev, box)
+    with pytest.raises(LoadError, match=r"^Load cancelled\.$"):
+        sandbox.load_isolated(p, cancel=ev, _target=T + "stubborn", stop_grace=1.5)
+    assert time.monotonic() - box["set"] < 0.5
+    time.sleep(0.5)
+    assert alive(box["pid"])                                   # asked, given time
+    folders = list(tmpd.glob("termcad-load-*"))
+    assert len(folders) == 1 and (folders[0] / "stop").exists()
+    assert wait_for(lambda: not alive(box["pid"]), 5)          # then killed
+    assert time.monotonic() - box["set"] > 1.4
+    assert wait_for(lambda: no_folders(tmpd), 5)
+
+
+def test_cancel_non_solidworks_killed_at_once(tmp_path, tmpd):
+    p = tmp_path / "x.3mf"
+    ev, box = threading.Event(), {}
+    cancel_when_started(p, ev, box)
+    with pytest.raises(LoadError, match=r"^Load cancelled\.$"):
+        sandbox.load_isolated(p, cancel=ev, _target=T + "stubborn", stop_grace=5)
+    assert time.monotonic() - box["set"] < 0.5
+    assert not alive(box["pid"])
+    assert no_folders(tmpd)
+
+
+def test_timeout_polite_child_cleans_up_before_error(tmp_path, tmpd):
+    p = tmp_path / "x.sldprt"
+    t = time.monotonic()
+    with pytest.raises(LoadError, match=r"took longer than 1 s"):
+        sandbox.load_isolated(p, timeout=1.0, _target=T + "polite", stop_grace=5)
+    assert time.monotonic() - t < 4
+    assert Path(str(p) + ".cleaned").exists()
+    assert sandbox.last_stats["outcome"] == "timeout"
+    assert no_folders(tmpd)
+
+
+def test_timeout_stubborn_child_killed_after_grace(tmp_path, tmpd):
+    p = tmp_path / "x.sldprt"
+    t = time.monotonic()
+    with pytest.raises(LoadError, match=r"took longer than 1 s"):
+        sandbox.load_isolated(p, timeout=1.0, _target=T + "stubborn", stop_grace=1.0)
+    dt = time.monotonic() - t
+    assert 1.9 < dt < 6
+    assert not alive(child_pid(p))
+    assert no_folders(tmpd)
+
+
+def test_timeout_non_solidworks_killed_at_once(tmp_path, tmpd):
+    p = tmp_path / "x.3mf"
+    t = time.monotonic()
+    with pytest.raises(LoadError, match=r"took longer than 1 s"):
+        sandbox.load_isolated(p, timeout=1.0, _target=T + "stubborn", stop_grace=5)
+    assert time.monotonic() - t < 2.5
+    assert not alive(child_pid(p))
+
+
+def test_child_exits_on_its_own_after_stop(tmp_path, tmpd):
+    """The parent waits long, the child's own watchdog ends it child_grace after the stop request."""
+    p = tmp_path / "x.sldprt"
+    ev, box = threading.Event(), {}
+    cancel_when_started(p, ev, box)
+    with pytest.raises(LoadError, match=r"^Load cancelled\.$"):
+        sandbox.load_isolated(p, cancel=ev, _target=T + "stubborn", stop_grace=60, child_grace=1.0)
+    assert wait_for(lambda: not alive(box["pid"]), 6)
+    assert time.monotonic() - box["set"] > 0.9
+    assert wait_for(lambda: no_folders(tmpd), 5)
+
+
+PARENT = """
+import os, sys, threading, tempfile, time
+from pathlib import Path
+from termcad import sandbox
+tempfile.tempdir = sys.argv[2]
+p = Path(sys.argv[1])
+threading.Thread(target=lambda: sandbox.load_isolated(p, _target=sys.argv[3], child_grace=1.0),
+                 daemon=True).start()
+f = Path(str(p) + ".pid")
+while not (f.exists() and f.read_text()):
+    time.sleep(0.02)
+os._exit(0)
+"""
+
+
+@pytest.mark.parametrize("target", ["polite", "stubborn"])
+def test_child_exits_when_parent_dies(tmp_path, tmpd, target):
+    p = tmp_path / "x.sldprt"
+    env = dict(os.environ, PYTHONPATH=str(ROOT))
+    subprocess.run([sys.executable, "-c", PARENT, str(p), str(tmpd), T + target], cwd=ROOT, env=env,
+                   timeout=30, check=True)
+    pid = child_pid(p)
+    assert wait_for(lambda: not alive(pid), 8), "orphaned loader child kept running"
+    if target == "polite":
+        assert Path(str(p) + ".cleaned").exists()             # treated as a stop request: it cleaned up
+    assert wait_for(lambda: no_folders(tmpd), 5)              # and removed its own load folder
+
+
+QUITTER = """
+import sys, threading, tempfile, time
+from pathlib import Path
+from termcad import sandbox
+from termcad.types import LoadError
+tempfile.tempdir = sys.argv[2]
+p = Path(sys.argv[1])
+ev = threading.Event()
+def go():
+    f = Path(str(p) + ".pid")
+    while not (f.exists() and f.read_text()):
+        time.sleep(0.02)
+    ev.set()
+threading.Thread(target=go, daemon=True).start()
+try:
+    sandbox.load_isolated(p, cancel=ev, _target=sys.argv[3], child_grace=1.0)
+except LoadError as e:
+    print(e)
+"""
+
+
+@pytest.mark.parametrize("target", ["polite", "stubborn"])
+def test_quitting_after_cancel_does_not_wait(tmp_path, tmpd, target):
+    """Cancel, then exit normally: the process ends at once (default 10 s grace not awaited), the child
+    stops by itself (its watchdog, child_grace) and its load folder is still removed."""
+    p = tmp_path / "x.sldprt"
+    env = dict(os.environ, PYTHONPATH=str(ROOT))
+    t = time.monotonic()
+    r = subprocess.run([sys.executable, "-c", QUITTER, str(p), str(tmpd), T + target], cwd=ROOT, env=env,
+                       timeout=30, check=True, capture_output=True, text=True)
+    pid = child_pid(p)
+    assert r.stdout.strip() == "Load cancelled."
+    assert time.monotonic() - t < 8                            # not stop_grace (10 s) on top of start-up
+    assert wait_for(lambda: not alive(pid), 8)
+    assert wait_for(lambda: no_folders(tmpd), 5)

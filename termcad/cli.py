@@ -9,7 +9,14 @@ import shutil
 import sys
 from pathlib import Path
 
+from termcad.textsafe import clean
 from termcad.types import Camera, LoadError
+
+
+def say(text, file=None) -> None:
+    """Print one message that may quote file names or file contents, without its control characters
+    (a name or note holding ESC sequences must not drive the terminal)."""
+    print(clean(text), file=sys.stderr if file is None else file)
 
 
 def ansi(frame, plain: bool) -> str:
@@ -47,22 +54,22 @@ def export_main(argv: list[str]) -> int:
     a = p.parse_args(argv)
     src = Path(a.path).expanduser()
     if src.suffix.lower() not in (".sldprt", ".sldasm"):
-        print(f"termcad: {src.name}: export reads .sldprt or .sldasm files.", file=sys.stderr)
+        say(f"termcad: {src.name}: export reads .sldprt or .sldasm files.")
         return 1
     if not src.is_file():
-        print(f"termcad: {src}: no such file.", file=sys.stderr)
+        say(f"termcad: {src}: no such file.")
         return 1
     out = Path(a.output).expanduser() if a.output else src.with_suffix(".termcad")
     if out.suffix.lower() != ".termcad":
         out = out.with_name(out.name + ".termcad")
     if out.resolve() == src.resolve():
-        print(f"termcad: refusing to overwrite the source file {src.name}.", file=sys.stderr)
+        say(f"termcad: refusing to overwrite the source file {src.name}.")
         return 1
     if out.exists() and not a.force:
-        print(f"termcad: {out} already exists (use --force to overwrite).", file=sys.stderr)
+        say(f"termcad: {out} already exists (use --force to overwrite).")
         return 1
     if out.is_dir():
-        print(f"termcad: {out} is a folder.", file=sys.stderr)
+        say(f"termcad: {out} is a folder.")
         return 1
     return _export(src, out, a.yes)
 
@@ -79,7 +86,7 @@ def _export(src: Path, out: Path, yes: bool) -> int:
     try:
         fd, tmp = tempfile.mkstemp(dir=out.parent, prefix=f".{out.name}.", suffix=".tmp")
     except OSError as e:
-        print(f"termcad: cannot write to {out.parent} ({e.strerror or e}).", file=sys.stderr)
+        say(f"termcad: cannot write to {out.parent} ({e.strerror or e}).")
         return 1
     os.close(fd)
     start = time.monotonic()
@@ -92,14 +99,14 @@ def _export(src: Path, out: Path, yes: bool) -> int:
                 break
             except ConfirmNeeded as e:
                 if convert_big or not sys.stdin.isatty():
-                    print(f"termcad: {e} Run again with --yes to convert it.", file=sys.stderr)
+                    say(f"termcad: {e} Run again with --yes to convert it.")
                     return 1
-                if input(f"{e} [y/N] ").strip().lower() not in ("y", "yes"):
+                if input(clean(f"{e} [y/N] ")).strip().lower() not in ("y", "yes"):
                     return 1
                 convert_big = True
         os.replace(tmp, out)
     except LoadError as e:
-        print(f"termcad: {e}", file=sys.stderr)
+        say(f"termcad: {e}")
         return 1
     finally:
         if os.path.exists(tmp):
@@ -115,11 +122,11 @@ def _export(src: Path, out: Path, yes: bool) -> int:
     else:
         how = "read from the file itself, no SolidWorks: tree and flat preview only, no 3D geometry"
     size = out.stat().st_size
-    print(f"Wrote {out} ({size / 1024:,.0f} KB: {info['meshes']} mesh{'es' * (info['meshes'] != 1)}, "
+    say(f"Wrote {out} ({size / 1024:,.0f} KB: {info['meshes']} mesh{'es' * (info['meshes'] != 1)}, "
           f"{info['instances']} placed, {info['triangles']:,} triangles; {how}) "
-          f"in {time.monotonic() - start:.1f} s")
+          f"in {time.monotonic() - start:.1f} s", file=sys.stdout)
     for w in m.warnings:
-        print(f"  warning: {w}", file=sys.stderr)
+        say(f"  warning: {w}")
     return 0
 
 
@@ -161,7 +168,7 @@ def main(argv: list[str] | None = None) -> int:
     if not a.path:
         p.error("--print needs a file")
     try:
-        from termcad.loaders import load
+        from termcad import sandbox   # parses in a watched child (memory and time limits), like the app
 
         if a.size:
             try:
@@ -179,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
             if not files:
                 raise LoadError(f"{path}: no supported files in this folder.")
             path = files[0]
-        model = load(path)
+        model = sandbox.load(path)
         yaw, pitch = VIEWS[a.view]
         cam = Camera(yaw=yaw, pitch=pitch)
         source = render.Scene(model.tris, model.colors) if model.tris is not None else model.image
@@ -189,17 +196,17 @@ def main(argv: list[str] | None = None) -> int:
             cam.zoom = render.fit_zoom(source, cam, cols, rows, a.style)  # the part fills the frame
         mode = a.colors or ("file" if model.colors is not None else "off")
         if mode == "file" and model.colors is None:
-            print("termcad: This file has no colors", file=sys.stderr)
+            say("termcad: This file has no colors")
             mode = "off"
         frame = render.draw(source, cam, cols, rows, a.style, axes=not a.no_axes, mode=mode, solid=solid)
     except LoadError as e:
-        print(f"termcad: {e}", file=sys.stderr)
+        say(f"termcad: {e}")
         return 1
     except Exception as e:  # never a traceback for a bad file
-        print(f"termcad: {a.path}: {type(e).__name__}: {e}", file=sys.stderr)
+        say(f"termcad: {a.path}: {type(e).__name__}: {e}")
         return 1
     if model.note:
-        print(model.note, file=sys.stderr)
+        say(model.note)
     try:
         print(ansi(frame, plain=not a.color))
         sys.stdout.flush()
