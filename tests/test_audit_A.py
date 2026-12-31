@@ -101,9 +101,21 @@ def assert_clean(*texts):
         assert not CONTROL.search(t), repr(t)
 
 
-def test_print_cleans_file_name_in_errors(tmp_path, capsys):
+# Windows refuses file names with control characters (1-31): there, files that must exist get plain
+# names (their contents still carry the escapes) and names are tested on paths that don't exist.
+NAMES_OK = sys.platform != "win32"
+
+
+def evil_name(stem, suffix):
+    return f"{stem}{EVIL if NAMES_OK else ''}{suffix}"
+
+
+@pytest.mark.parametrize("exists", [False, pytest.param(True, marks=pytest.mark.skipif(
+    not NAMES_OK, reason="Windows refuses control characters in file names"))])
+def test_print_cleans_file_name_in_errors(tmp_path, capsys, exists):
     p = tmp_path / f"bad{EVIL}.stl"
-    p.write_bytes(b"not an stl at all")
+    if exists:
+        p.write_bytes(b"not an stl at all")
     assert cli.main([str(p), "--print", "--size", "30x10"]) == 1
     out, err = capsys.readouterr()
     assert "pwn" in err and "evil" in err
@@ -114,7 +126,7 @@ def test_print_cleans_note_and_loader_errors(tmp_path, capsys, monkeypatch):
     real = sandbox.load
     target = {"t": T + "evil_model"}
     monkeypatch.setattr(sandbox, "load", lambda path, **kw: real(path, _target=target["t"], **kw))
-    p = small_3mf(tmp_path / f"a{EVIL}.3mf")
+    p = small_3mf(tmp_path / evil_name("a", ".3mf"))
     assert cli.main([str(p), "--print", "--size", "30x10"]) == 0
     out, err = capsys.readouterr()
     assert "note" in err and "pwn" in err
@@ -130,7 +142,7 @@ def test_print_cleans_unexpected_errors(tmp_path, capsys, monkeypatch):
     def boom(path, **kw):
         raise ValueError(f"weird {EVIL}")
     monkeypatch.setattr(sandbox, "load", boom)
-    p = small_3mf(tmp_path / f"a{EVIL}.3mf")
+    p = small_3mf(tmp_path / evil_name("a", ".3mf"))
     assert cli.main([str(p), "--print"]) == 1
     out, err = capsys.readouterr()
     assert "ValueError" in err and "weird" in err
@@ -141,18 +153,18 @@ def test_export_cleans_names_and_warnings(tmp_path, capsys, monkeypatch):
     real = sandbox.load_isolated
     monkeypatch.setattr(sandbox, "load_isolated",
                         lambda path, **kw: real(path, **{**kw, "_target": T + "evil_export"}))
-    src = tmp_path / f"p{EVIL}.sldprt"
+    src = tmp_path / evil_name("p", ".sldprt")
     src.write_bytes(b"junk")
     assert cli.main(["export", str(src)]) == 0
     out, err = capsys.readouterr()
     assert "Wrote" in out and "warn" in err
     assert_clean(out, err)
-    for args in (["export", str(src)],                                 # exists
-                 ["export", str(tmp_path / f"m{EVIL}.sldprt")],        # no such file
-                 ["export", str(tmp_path / f"m{EVIL}.stl")]):          # wrong kind
+    for args, quoted in ((["export", str(src)], NAMES_OK),                         # exists
+                         (["export", str(tmp_path / f"m{EVIL}.sldprt")], True),    # no such file
+                         (["export", str(tmp_path / f"m{EVIL}.stl")], True)):      # wrong kind
         assert cli.main(args) == 1
         out, err = capsys.readouterr()
-        assert "pwn" in err
+        assert ("pwn" in err) == quoted
         assert_clean(out, err)
 
 
