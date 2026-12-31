@@ -4,11 +4,14 @@ Route 1 (Windows): an installed SolidWorks, through COM (pywin32):
 - parts: the feature tree (FirstFeature / GetNextFeature, sub-features such as sketches, suppression)
   and the part's mesh, exported as an STL *copy* into the cache folder;
 - assemblies: the component tree (GetComponents / GetChildren, Name2, suppression, visibility,
-  Transform2) and one STL per unique part, placed per copy and fitted to the triangle budget by
-  termcad.assembly. An assembly of more than BIG_ASSEMBLY components raises ConfirmNeeded unless
+  Transform2) and one STL per unique part, placed per copy by termcad.assembly, at full detail. An assembly of more than BIG_ASSEMBLY components raises ConfirmNeeded unless
   load(..., convert_big=True).
   Documents are opened silent + read-only; ones the user already had open are only read, never closed;
   ones we opened are closed without saving. Nothing ever calls Save on a document.
+  A stop request (termcad.stopping) is checked between COM calls; on a stop or any error the STL
+  preferences are restored, the documents we opened are closed and a SolidWorks we started is exited
+  (each step runs even if an earlier one fails), and a stop raises LoadError("Load cancelled.") rather
+  than falling back to route 2.
   Results are cached as .termcad files (termcad.loaders.termcad_file) keyed by the files they came from.
   Any COM failure falls back to route 2, with a warning saying what failed.
 Route 2 (all platforms): read the file directly (termcad.loaders.swfile, with caps):
@@ -19,7 +22,10 @@ Route 3: the preview picture saved inside the file, as a flat image (parts, and 
 component tree can't be read or has nothing to draw).
 
 Every route produces a termcad_file.Bundle (unique meshes + per-copy transforms + tree), which is what
-`termcad export` writes and what load() turns into a Model. Feature nodes carry details["icon"], one of
+`termcad export` writes and what load() turns into a Model. Exports and the conversion cache hold every
+triangle (up to the .termcad limit of termcad_file.MAX_MESH_TRIS, with a warning if that forces
+simplification); the 150k-triangle drawing budget is applied only when drawing (to_model, or the
+direct route's own assembly planner when viewing). Feature nodes carry details["icon"], one of
 ICONS, for the tree panel.
 
 The SolidWorks file is only ever opened for reading; nothing is written next to it.
@@ -40,7 +46,7 @@ from pathlib import Path
 
 import numpy as np
 
-from termcad import assembly
+from termcad import assembly, stopping
 from termcad.loaders import termcad_file as pf
 from termcad.loaders import swfile
 from termcad.types import LoadError, Model, Node
@@ -52,7 +58,7 @@ MAX_COORD_M = 1e6                          # |coordinate| in metres above this i
 BIG_ASSEMBLY = 200                         # components; more than this asks before converting
 MAX_FEATURES = 20_000                      # features walked through COM
 MAX_SUB_DEPTH = 8
-CACHE_VERSION = 1
+CACHE_VERSION = 2                          # 2: assemblies cached at full detail
 
 # SolidWorks API constants (swconst)
 SW_DOC_PART, SW_DOC_ASSEMBLY = 1, 2
@@ -112,10 +118,13 @@ def z_up_to_y_up(tris: np.ndarray) -> np.ndarray:
     return np.stack([t[..., 0], t[..., 2], -t[..., 1]], axis=-1)
 
 
-def bundle(path, convert_big: bool = False) -> pf.Bundle:
-    """Meshes, placements, tree and warnings of a SolidWorks file, by the best route available."""
+def bundle(path, convert_big: bool = False, full: bool = False) -> pf.Bundle:
+    """Meshes, placements, tree and warnings of a SolidWorks file, by the best route available.
+    full: every triangle (for export), not fitted to the drawing budget. The SolidWorks route is always
+    full detail (it is cached, and drawing applies the budget); full only changes the direct route."""
     path = Path(path)
     swfile.check_file_size(path)
+    stopping.check()
     reason = ""
     if sys.platform == "win32":
         try:
@@ -123,8 +132,10 @@ def bundle(path, convert_big: bool = False) -> pf.Bundle:
         except ConfirmNeeded:
             raise
         except Exception as e:   # anything goes wrong with COM: fall back to reading the file
+            if stopping.stop_requested():
+                raise LoadError("Load cancelled.") from None
             reason = f"SolidWorks export failed: {_why(e)}"
-    b = _direct_bundle(path, reason)
+    b = _direct_bundle(path, reason, full)
     if reason:
         b.warnings.insert(0, f"{reason}; showing what the file itself holds")
         b.note += f" ({reason})"
@@ -136,7 +147,7 @@ def _why(e: BaseException) -> str:
     return f"{type(e).__name__}: {text}" if not text or not isinstance(e, (RuntimeError, LoadError)) else text
 
 
-def _direct_bundle(path: Path, reason: str = "") -> pf.Bundle:
+def _direct_bundle(path: Path, reason: str = "", full: bool = False) -> pf.Bundle:
     is_asm = path.suffix.lower() == ".sldasm"
     try:
         f = swfile.open_file(path)
@@ -150,9 +161,10 @@ def _direct_bundle(path: Path, reason: str = "") -> pf.Bundle:
                 tree = [Node(NEEDS_SW_COMPONENTS, kind="folder")]
             else:
                 collect: dict = {}
-                model = assembly.build(*defs, path, folder=path.parent, collect=collect)
+                model = assembly.build(*defs, path, folder=path.parent, collect=collect,
+                                       **({"budget": None, "max_unique": pf.MAX_MESH_TRIS} if full else {}))
                 model.warnings[:0] = f.warnings
-                if len(model.tris):
+                if collect["instances"]:
                     return from_build(path, model, collect, defs[1], "direct")
                 tree, warnings = model.tree, model.warnings
         else:
@@ -534,28 +546,6 @@ def cache_dir() -> Path:
     return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "termcad"
 
 
-def cache_key(path: Path) -> str:
-    st = path.stat()
-    text = f"{path.resolve()}|{st.st_size}|{st.st_mtime_ns}"
-    return hashlib.sha256(text.encode()).hexdigest()[:32]
-
-
-def merge_stls(folder: Path) -> np.ndarray:
-    from termcad.loaders.stl import load as load_stl
-    files = sorted(p for p in Path(folder).iterdir() if p.suffix.lower() == ".stl")
-    if not files:
-        raise RuntimeError("no STL was written")
-    return np.concatenate([load_stl(p).tris for p in files]).astype(np.float64)
-
-
-# ---------------------------------------------------------------- route 1: SolidWorks COM
-
-def cache_dir() -> Path:
-    if sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
-        return Path(os.environ["LOCALAPPDATA"]) / "termcad" / "cache"
-    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "termcad"
-
-
 def cache_key(path: Path, extra: str = "") -> str:
     st = path.stat()
     text = f"{path.resolve()}|{st.st_size}|{st.st_mtime_ns}|{extra}"
@@ -623,24 +613,35 @@ class _Com:
         return self.wc.VARIANT(self.pythoncom.VT_DISPATCH, None)
 
 
+def _quietly(fn, *args) -> None:
+    """A clean-up call that must not stop the other clean-up steps or hide the error being raised."""
+    try:
+        fn(*args)
+    except Exception:
+        pass
+
+
 @contextmanager
 def _solidworks():
-    """The running SolidWorks, or a new hidden one that is exited afterwards."""
+    """The running SolidWorks, or a new hidden one that is exited afterwards (also on a stop or error;
+    one that was already running is never exited)."""
     com = _Com()
     com.pythoncom.CoInitialize()
     try:
         try:
             app, started = com.wc.GetActiveObject("SldWorks.Application"), False
         except Exception:
+            stopping.check()
             app, started = com.wc.DispatchEx("SldWorks.Application"), True
-            app.Visible = False
         try:
+            if started:
+                app.Visible = False
             yield app, com
         finally:
             if started:
-                app.ExitApp()
+                _quietly(app.ExitApp)
     finally:
-        com.pythoncom.CoUninitialize()
+        _quietly(com.pythoncom.CoUninitialize)
 
 
 @contextmanager
@@ -648,6 +649,7 @@ def _opened(app, com: _Com, path: Path):
     """The document, opened silent + read-only unless the user already has it open. Only a document
     opened here is closed afterwards (CloseDoc never saves); an open one is only read."""
     src = str(path.resolve())
+    stopping.check()
     doc = app.GetOpenDocumentByName(src)
     opened = doc is None
     if opened:
@@ -660,7 +662,7 @@ def _opened(app, com: _Com, path: Path):
         yield doc
     finally:
         if opened:
-            app.CloseDoc(doc.GetTitle())
+            _quietly(lambda: app.CloseDoc(doc.GetTitle()))
 
 
 @contextmanager
@@ -674,10 +676,10 @@ def _stl_prefs(app):
             app.SetUserPreferenceToggle(k, v)
         app.SetUserPreferenceIntegerValue(SW_STL_UNITS, SW_MM)
         yield
-    finally:
+    finally:                                    # every one, even if another fails
         for k, v in old_toggles.items():
-            app.SetUserPreferenceToggle(k, v)
-        app.SetUserPreferenceIntegerValue(SW_STL_UNITS, old_units)
+            _quietly(app.SetUserPreferenceToggle, k, v)
+        _quietly(app.SetUserPreferenceIntegerValue, SW_STL_UNITS, old_units)
 
 
 def _export_doc(com: _Com, doc, name: str) -> np.ndarray:
@@ -685,6 +687,7 @@ def _export_doc(com: _Com, doc, name: str) -> np.ndarray:
     its own file name), written into a fresh folder in the cache, read back, folder removed."""
     base = cache_dir() / "export"
     base.mkdir(parents=True, exist_ok=True)
+    stopping.check()
     with tempfile.TemporaryDirectory(prefix="termcad-", dir=base) as tmp:
         out = Path(tmp) / ((re.sub(r"[^\w.-]+", "_", name) or "part") + ".stl")
         errors, warnings = com.byref_int(), com.byref_int()
@@ -701,6 +704,7 @@ def _com_bundle(path: Path, convert_big: bool) -> pf.Bundle:
     is_asm = path.suffix.lower() == ".sldasm"
     with _solidworks() as (app, com):
         with _opened(app, com, path) as doc:
+            stopping.check()
             if is_asm:
                 n = component_count(doc)
                 if n > BIG_ASSEMBLY and not convert_big:
@@ -709,6 +713,7 @@ def _com_bundle(path: Path, convert_big: bool) -> pf.Bundle:
                 b = _com_assembly(app, com, doc, path)
             else:
                 b = _com_part(app, com, doc, path)
+    fit_file_limit(b)
     _store(path, b)
     return b
 
@@ -776,6 +781,7 @@ def _sub_features(feat, depth: int, budget: list) -> list[Node]:
         return out
     sub = feat.GetFirstSubFeature()
     while sub is not None and budget[0] > 0:
+        stopping.check()
         budget[0] -= 1
         node = _feature_node(sub)
         if node is not None:
@@ -792,6 +798,7 @@ def feature_tree(doc) -> list[Node]:
     feats = []
     f = doc.FirstFeature()
     while f is not None and len(feats) < MAX_FEATURES:
+        stopping.check()
         feats.append(f)
         f = f.GetNextFeature()
     budget = [MAX_FEATURES]
@@ -819,6 +826,7 @@ def _com_part(app, com: _Com, doc, path: Path) -> pf.Bundle:
     try:
         tree = feature_tree(doc)
     except Exception as e:
+        stopping.check()
         tree = None
         warnings.append(f"Could not read the feature tree through SolidWorks ({_why(e)}); "
                         "showing the file's own list")
@@ -902,6 +910,7 @@ class _Walk:
             raise LoadError(f"assembly is nested more than {assembly.MAX_DEPTH} levels deep.")
         out = []
         for comp in comps:
+            stopping.check()
             if self.count >= assembly.MAX_COMPONENTS:
                 self.skipped += 1
                 continue
@@ -995,9 +1004,11 @@ def _com_assembly(app, com: _Com, doc, path: Path) -> pf.Bundle:
         with _stl_prefs(app):
             for key, comp in w.need.items():
                 part = w.parts[key]
+                stopping.check()
                 try:
                     tris = _part_tris(app, com, comp, part)
                 except Exception as e:
+                    stopping.check()            # a stop is not a failed part
                     failed.append(f"{assembly.base_name(part.file) or part.name} ({_why(e)})")
                     continue
                 if not len(tris):
@@ -1007,7 +1018,8 @@ def _com_assembly(app, com: _Com, doc, path: Path) -> pf.Bundle:
                 part.bbox = np.stack([v.min(0), v.max(0)])
                 (Path(stage) / f"{part.name}.stl").write_bytes(pf.stl_bytes(tris))
         collect: dict = {}
-        model = assembly.build(top, w.parts, w.asms, path, folder=Path(stage), collect=collect)
+        model = assembly.build(top, w.parts, w.asms, path, folder=Path(stage), collect=collect,
+                               budget=None, max_unique=pf.MAX_MESH_TRIS)
     if failed:
         warnings.append(f"Could not export {len(failed)} part{'s' * (len(failed) != 1)} through SolidWorks: "
                         + "; ".join(failed[:10]) + (" …" if len(failed) > 10 else ""))
@@ -1024,11 +1036,35 @@ def _com_assembly(app, com: _Com, doc, path: Path) -> pf.Bundle:
 
 # ---------------------------------------------------------------- termcad export (runs in the sandbox child)
 
+def fit_file_limit(b: pf.Bundle, limit: int | None = None) -> None:
+    """Simplify the bundle's meshes (in place, with a warning) if together they hold more triangles than
+    a .termcad file may (termcad_file.MAX_MESH_TRIS); otherwise leave every triangle as it is."""
+    limit = pf.MAX_MESH_TRIS if limit is None else limit
+    total = sum(len(t) for _, t in b.meshes)
+    if total <= limit:
+        return
+    f = limit / total
+
+    def ranges():
+        sizes = np.array([len(b.meshes[m][1]) for m, _ in b.instances], dtype=np.int64)
+        end = np.cumsum(sizes)
+        return end - sizes, end
+
+    old_start, old_end = ranges()
+    b.meshes = [(name, assembly.simplify(np.asarray(t, np.float64), max(assembly.BOX_TRIS, int(len(t) * f))))
+                for name, t in b.meshes]
+    if b.tree is not None:          # tree ranges index the combined mesh: move them to the smaller one
+        pf._remap(b.tree, old_start, old_end, *ranges(), int(old_end[-1]) if len(old_end) else 0)
+    b.warnings.append(f"Meshes simplified from {total:,} to {sum(len(t) for _, t in b.meshes):,} triangles "
+                      f"(a .termcad file holds at most {limit:,})")
+
+
 def export_target(path, out: str, convert_big: bool = False) -> Model:
     """Write the .termcad for `path` to `out` (the parent renames it into place). Returns a Model holding
     only a summary: note = JSON {"source", "meshes", "instances", "triangles"}, and the warnings."""
     path = Path(path)
-    b = bundle(path, convert_big)
+    b = bundle(path, convert_big, full=True)
+    fit_file_limit(b)
     pf.write(b, out, atomic=False)
     tris = sum(len(b.meshes[m][1]) for m, _ in b.instances)
     summary = {"source": b.source, "meshes": len(b.meshes), "instances": len(b.instances), "triangles": tris,

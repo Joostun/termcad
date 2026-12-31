@@ -19,6 +19,9 @@ Rules
   before the next one is read. A part whose share is under MIN_MESH_TRIS triangles per copy is drawn as
   its box instead ("N small parts drawn as boxes"). If even one box per copy is over budget, the copies
   with the smallest boxes are not drawn at all.
+- The budget is for drawing only. build(..., budget=None) keeps every part at full detail (for
+  `termcad export` and the SolidWorks conversion cache); the budget is applied later, when the result
+  is drawn (termcad_file.to_model).
 - Suppressed and hidden components are listed in the tree but not drawn.
 - Identical siblings (same part or sub-assembly, same suppressed/hidden state) are grouped into one Node
   with count > 1; its tris range covers all copies, and a grouped sub-assembly shows the children of its
@@ -267,13 +270,22 @@ def _fmt(v) -> str:
 
 
 def build(top: AsmDef, parts: dict[str, PartDef], asms: dict[str, AsmDef], path: Path,
-          folder: Path | None = None, budget: int = TOTAL_TRIS, collect: dict | None = None) -> Model:
+          folder: Path | None = None, budget: int | None = TOTAL_TRIS, collect: dict | None = None,
+          max_unique: int | None = None) -> Model:
     """Expand, plan the triangle budget, load + simplify each needed part once, emit.
 
     collect, if given, receives "geom" {part key: triangles in part coordinates, as drawn} and
     "instances" [(part key, 4x4 world transform, start, stop)] for every drawn copy, in output order
-    (used by the .termcad export)."""
+    (used by the .termcad export).
+
+    budget=None is full detail, for export and the conversion cache: no drawing budget, every part
+    with a mesh is kept as loaded, and the Model's tris are left empty (the geometry is only in collect,
+    which is then required; placing every copy could be far bigger than any one mesh). max_unique, if
+    given, caps the triangles of all unique parts together (a .termcad file holds at most
+    MAX_MESH_TRIS): a part that would go over it is simplified, with a warning."""
     path = Path(path)
+    if budget is None and collect is None:
+        raise ValueError("full-detail build needs collect")
     ctx = _Ctx(parts, asms)
     groups = _expand(top, np.eye(4), "", ctx, [])
     insts = list(_walk(groups))
@@ -290,7 +302,9 @@ def build(top: AsmDef, parts: dict[str, PartDef], asms: dict[str, AsmDef], path:
     geom: dict[str, np.ndarray] = {}           # part key -> triangles in part coordinates
     how: dict[str, str] = {}                   # part key -> "box" | "mesh" | "budget box"
     dropped: set[int] = set()
-    if BOX_TRIS * len(drawable) > budget:      # even boxes don't fit: drop the smallest copies
+    if budget is None:
+        _full_detail(drawable, parts, mesh_file, geom, how, warnings, max_unique)
+    elif BOX_TRIS * len(drawable) > budget:    # even boxes don't fit: drop the smallest copies
         drawable = [i for i in drawable if boxable(i.part)]
         order = sorted(drawable, key=lambda i: -_world_volume(i.part.bbox, i.world))
         keep = budget // BOX_TRIS
@@ -355,7 +369,7 @@ def build(top: AsmDef, parts: dict[str, PartDef], asms: dict[str, AsmDef], path:
     # --- emit (tree order, so every subtree's triangles are contiguous)
     drawn = {id(i) for i in drawable if i.part.key in geom}
     total = sum(len(geom[i.part.key]) for i in drawable if id(i) in drawn)
-    out = np.empty((total, 3, 3), dtype=np.float64)
+    out = np.empty((total if budget is not None else 0, 3, 3), dtype=np.float64)
     pos = 0
 
     def emit(groups):
@@ -367,7 +381,8 @@ def build(top: AsmDef, parts: dict[str, PartDef], asms: dict[str, AsmDef], path:
                     emit(inst.children)
                 elif id(inst) in drawn:
                     t = geom[inst.part.key]
-                    out[pos:pos + len(t)] = transform(t, inst.world)
+                    if budget is not None:
+                        out[pos:pos + len(t)] = transform(t, inst.world)
                     if collect is not None:
                         collect.setdefault("instances", []).append((inst.part.key, inst.world, pos, pos + len(t)))
                     pos += len(t)
@@ -387,6 +402,37 @@ def build(top: AsmDef, parts: dict[str, PartDef], asms: dict[str, AsmDef], path:
     if approx:
         note += "; boxes are approximate (export STL or 3MF for real geometry)"
     return Model(path, tris=out, note=note + ".", tree=tree, warnings=warnings)
+
+
+def _full_detail(drawable, parts, mesh_file, geom, how, warnings, max_unique) -> None:
+    """Plan for budget=None: every part with a mesh at full detail, boxes for the rest; the unique
+    triangles kept under max_unique (smallest parts first; a part that would go over is simplified)."""
+    keys = list(dict.fromkeys(i.part.key for i in drawable))
+    used, simplified = 0, []
+    boxable = lambda p: p.bbox is not None and not _empty(p.bbox)          # noqa: E731
+    for k in sorted(keys, key=lambda k: _area(parts[k].bbox)):
+        if mesh_file[k] is None:
+            how[k] = "box"
+            used += BOX_TRIS
+            continue
+        try:
+            tris = _load_mesh(mesh_file[k])
+        except LoadError as e:
+            warnings.append(f"Could not load {mesh_file[k].name}: {e}")
+            how[k] = "box" if boxable(parts[k]) else "none"
+            used += BOX_TRIS * (how[k] == "box")
+            continue
+        if max_unique is not None and used + len(tris) > max_unique:
+            tris = simplify(tris, max(BOX_TRIS, max_unique - used))
+            simplified.append(k)
+        geom[k] = tris
+        how[k] = "mesh"
+        used += len(tris)
+    if simplified:
+        n = len(simplified)
+        warnings.append(f"{n:,} part{'s' * (n != 1)} simplified to keep all parts under {max_unique:,} triangles "
+                        f"(the limit of a .termcad file): {', '.join(parts[k].name for k in simplified[:5])}"
+                        + (" …" if n > 5 else ""))
 
 
 def _nodes(groups, how, mesh_file, dropped) -> list[Node]:
