@@ -29,6 +29,7 @@ from rich.text import Text
 from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.message import Message
 from textual.containers import Horizontal, VerticalScroll
 from textual.screen import ModalScreen
 from textual.strip import Strip
@@ -49,6 +50,14 @@ from termcad.tree import Details, TreePanel, TreeView, details_text
 TREE_MIN_WIDTH = 100   # the tree panel opens by itself only in terminals at least this wide
 
 ACCENT = "#d97757"  # the one accent colour: prompt, file name, errors
+
+
+class FromLoad(Message):
+    """A load worker's result, posted (never waited for) so a worker can finish while the app exits."""
+
+    def __init__(self, callback, *args) -> None:
+        super().__init__()
+        self.callback, self.args = callback, args
 
 VIEWS = {
     "front": (0, 0), "back": (180, 0), "left": (90, 0), "right": (-90, 0),
@@ -482,6 +491,11 @@ class Termcad(App):
         self.confirm = None        # (path, count) while asking whether to convert a big assembly
         self._drawn_highlight = None
 
+    def exit(self, *args, **kwargs) -> None:
+        """q, /quit and Ctrl+C: stop a running load first, so the process need not wait for it."""
+        self.cancel_load(quiet=True)
+        super().exit(*args, **kwargs)
+
     def compose(self) -> ComposeResult:
         header = Static("no file", id="header")
         header.border_title = "termcad"
@@ -892,13 +906,24 @@ class Termcad(App):
                 raise LoadError(f"{path.name}: nothing to show in this file.")
         except LoadError as e:
             if is_confirm(e):
-                self.call_from_thread(self._ask_convert, gen, path, getattr(e, "count", None), str(e))
+                self._from_load(self._ask_convert, gen, path, getattr(e, "count", None), str(e))
             else:
-                self.call_from_thread(self._failed, gen, str(e))
+                self._from_load(self._failed, gen, str(e))
         except Exception as e:  # never show a traceback for a bad file
-            self.call_from_thread(self._failed, gen, f"{path.name}: could not open ({type(e).__name__}: {e})")
+            self._from_load(self._failed, gen, f"{path.name}: could not open ({type(e).__name__}: {e})")
         else:
-            self.call_from_thread(self._loaded, gen, model, scene, bbox)
+            self._from_load(self._loaded, gen, model, scene, bbox)
+
+    def _from_load(self, callback, *args) -> None:
+        """Hand a result to the app without waiting: call_from_thread would block forever once the app
+        has stopped (quit during a load), and the process could not exit until this thread ends."""
+        try:
+            self.post_message(FromLoad(callback, *args))
+        except RuntimeError:  # the app's loop is closed: nobody is left to show it
+            pass
+
+    def on_from_load(self, message: FromLoad) -> None:
+        message.callback(*message.args)
 
     def _failed(self, gen: int, message: str) -> None:
         if gen == self.generation:
