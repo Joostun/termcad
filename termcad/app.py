@@ -3,6 +3,11 @@
 The part never moves on its own: input handlers only change the camera and ask for a
 render; at most one render is pending at a time, so a burst of keys draws one frame.
 
+Detail: while the part is being turned, zoomed or panned (keys, drag, wheel) frames use the renderer's
+simplified mesh (draw(detail="fast")); SETTLE seconds after the last such input one full-detail frame
+is drawn, then nothing. Every other frame (load, preset view, style, colour, resize, tree) is full
+detail and needs no extra frame. A renderer whose draw() has no `detail` argument draws full frames only.
+
 Scale: camera.zoom = fit * user_zoom. `fit` makes the part fill the view and is recomputed
 only on load, reset, preset views, style change and resize, never while turning or changing the colour
 mode, so a turn never changes the scale. The status line shows user_zoom (1.0x = fitted).
@@ -17,6 +22,7 @@ component's centre the pivot: turning, zooming and resizing keep it in the middl
 """
 from __future__ import annotations
 
+import inspect
 import os
 import re
 from pathlib import Path
@@ -29,6 +35,7 @@ from rich.text import Text
 from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.message import Message
 from textual.containers import Horizontal, VerticalScroll
 from textual.screen import ModalScreen
 from textual.strip import Strip
@@ -39,6 +46,7 @@ from textual.widgets import Input, Static
 import threading
 
 from termcad.loaders import EXTENSIONS
+from termcad.textsafe import clean
 from termcad.sandbox import load  # parses in a watched child process (memory and time limits)
 from termcad.types import Camera, LoadError
 
@@ -49,6 +57,14 @@ from termcad.tree import Details, TreePanel, TreeView, details_text
 TREE_MIN_WIDTH = 100   # the tree panel opens by itself only in terminals at least this wide
 
 ACCENT = "#d97757"  # the one accent colour: prompt, file name, errors
+
+
+class FromLoad(Message):
+    """A load worker's result, posted (never waited for) so a worker can finish while the app exits."""
+
+    def __init__(self, callback, *args) -> None:
+        super().__init__()
+        self.callback, self.args = callback, args
 
 VIEWS = {
     "front": (0, 0), "back": (180, 0), "left": (90, 0), "right": (-90, 0),
@@ -65,6 +81,7 @@ DESC = Style(color="grey70")                    # descriptions: softer, still ea
 HEAD = Style(bold=True, color=ACCENT)
 HINTS = [("←↑↓→", "turn"), ("+/-", "zoom"), ("m", "style"), ("c", "color")]  # dropped from the right when narrow
 GAP = "   "
+DENSE = "too dense to draw fully"   # status notice while the renderer sets Frame.partial
 
 # Help panel: (key, description) rows per group; a key of None is a plain line.
 HELP_GROUPS = {
@@ -88,6 +105,7 @@ COL_W = 30  # width of the left column in the two-column panel
 # half as far as a row: the same hand movement turns the same amount either way.
 DRAG_YAW = 1.5
 DRAG_PITCH = 3.0
+SETTLE = 0.2      # seconds after the last move input: the one full-detail frame
 ARROW_STEP = 5    # degrees per arrow tap
 BIG_STEP = 45     # shift+arrow
 FINE_STEP = 1     # ctrl+arrow (macOS Terminal/iTerm2 option+←/→ arrive as ctrl+←/→ too) or alt+arrow
@@ -289,6 +307,8 @@ def complete_path(arg: str, prefix: str) -> str | None:
     if not names:
         return None
     best = names[0] if len(names) == 1 else os.path.commonprefix(names)
+    if clean(best) != best:  # a name with control characters is never put on screen as typed text
+        return None
     return None if best == tail else prefix + head + best
 
 
@@ -481,6 +501,16 @@ class Termcad(App):
         self.hidden = None         # ranges of Model.tris the user hid in the tree (h), or None
         self.confirm = None        # (path, count) while asking whether to convert a big assembly
         self._drawn_highlight = None
+        self.partial = False       # the last frame was too dense to draw fully (Frame.partial)
+        self._full_next = True     # a render asked for full detail since the last frame
+        self._drawn_fast = False   # the last frame used the simplified mesh: one full frame is owed
+        self._settle_timer = None
+        self._detail_fn = self._detail_ok = None
+
+    def exit(self, *args, **kwargs) -> None:
+        """q, /quit and Ctrl+C: stop a running load first, so the process need not wait for it."""
+        self.cancel_load(quiet=True)
+        super().exit(*args, **kwargs)
 
     def compose(self) -> ComposeResult:
         header = Static("no file", id="header")
@@ -502,8 +532,13 @@ class Termcad(App):
             self.open_path(Path(self.start_path).expanduser())
 
     # ---- rendering -------------------------------------------------------
-    def request_render(self) -> None:
-        """Schedule one render after the queued input is handled; never more than one."""
+    def request_render(self, moving: bool = False) -> None:
+        """Schedule one render after the queued input is handled; never more than one. `moving`: the
+        input turns, zooms or pans, so the frame may use the simplified mesh (see SETTLE)."""
+        if moving:
+            self._stop_settle()            # still moving: the full-detail frame waits for the input to stop
+        else:
+            self._full_next = True
         if not self._pending:
             self._pending = True
             self.query_one(View).call_later(self._render)
@@ -526,15 +561,46 @@ class Termcad(App):
             if self.pivot is not None and self.scene is not None:
                 self.camera.pan_x, self.camera.pan_y = render.pan_to(self.pivot, self.camera, cols, rows)
             self._drawn_highlight = self.highlight()
+            fast = self._takes_detail() and not self._full_next
+            self._full_next = False
+            extra = {"detail": "fast" if fast else "full"} if self._takes_detail() else {}
             try:
                 frame = render.draw(source, self.camera, cols, rows, self.style, axes=self.axes,
                                     mode=self.color_mode, solid=self.solid,
-                                    highlight=self._drawn_highlight, hidden=self.hidden)
+                                    highlight=self._drawn_highlight, hidden=self.hidden, **extra)
                 view.strips = frame_to_strips(frame)
+                self.partial = bool(getattr(frame, "partial", False))
             except Exception as e:  # a renderer bug must not crash the viewer
                 self.message, self.error = f"draw failed: {e}", True
+                self.partial = fast = False
+            self._drawn_fast = fast
+            self._stop_settle()
+            if fast:
+                self._settle_timer = self.set_timer(SETTLE, self._settle)
         view.refresh()
         self.update_status()
+
+    def _takes_detail(self) -> bool:
+        """Whether render.draw takes detail= (checked once per draw function)."""
+        fn = render.draw
+        if fn is not self._detail_fn:
+            self._detail_fn = fn
+            try:
+                self._detail_ok = "detail" in inspect.signature(fn).parameters
+            except (TypeError, ValueError):
+                self._detail_ok = False
+        return bool(self._detail_ok)
+
+    def _stop_settle(self) -> None:
+        if self._settle_timer is not None:
+            self._settle_timer.stop()
+            self._settle_timer = None
+
+    def _settle(self) -> None:
+        """Input stopped: replace the simplified frame with one full-detail frame (once)."""
+        self._settle_timer = None
+        if self._drawn_fast and not self._pending:
+            self.request_render()
 
     def update_status(self) -> None:
         self.query_one(StatusLine).refresh()
@@ -551,14 +617,23 @@ class Termcad(App):
         help_hint = Text.assemble(("?", KEY), (" help", DESC))
         room = width - len(right) - len(GAP)
         left = Text()
+        # Priority for the room on the left: an error, then the "too dense" notice, then other messages.
+        dense = Text(DENSE, Style(color=ACCENT)) if self.partial else None
+        dense_w = len(dense) + len(GAP) if dense is not None else 0
         if self.message:
-            first = self.message.partition("\n")[0]
+            first = clean(self.message.partition("\n")[0])   # file names and loader text: no escapes
             msg = Text(first, Style(bold=True, color=ACCENT) if self.error else DESC)
-            msg.truncate(max(room - len(help_hint) - len(GAP), 0), overflow="ellipsis")
+            msg_room = room - len(help_hint) - len(GAP)
+            if not self.error:
+                msg_room -= dense_w
+            msg.truncate(max(msg_room, 0), overflow="ellipsis")
             if len(msg):
                 left.append_text(msg)
                 left.append(GAP)
-        else:
+        if dense is not None and len(left) + dense_w + len(help_hint) <= room:
+            left.append_text(dense)
+            left.append(GAP)
+        if not self.message:
             hints = HINTS + ([("t", "tree")] if self.has_tree() else [])
             for key, desc in hints:
                 pair = Text.assemble((key, KEY), (" " + desc, DESC), GAP)
@@ -645,7 +720,7 @@ class Termcad(App):
             return  # e.g. a mouse move inside the same cell: nothing to draw
         c.yaw, c.pitch = yaw, pitch
         self.message = ""
-        self.request_render()
+        self.request_render(moving=True)
 
     def apply_zoom(self) -> None:
         self.camera.zoom = self.fit * self.user_zoom
@@ -659,7 +734,7 @@ class Termcad(App):
         # Enter on a small component may zoom past 50x; +/- then work from there.
         self.user_zoom = max(0.05, min(max(50.0, self.user_zoom), self.user_zoom * f))
         self.apply_zoom()
-        self.request_render()
+        self.request_render(moving=True)
 
     def set_view(self, name: str) -> None:
         if self.flat():
@@ -694,7 +769,7 @@ class Termcad(App):
             self.pivot = None                    # panning leaves the component pivot (pan stays as it is)
             self.camera.pan_x += pans[char][0]
             self.camera.pan_y += pans[char][1]
-            self.request_render()
+            self.request_render(moving=True)
         elif char and char in "1234567":
             self.set_view(list(VIEWS)[int(char) - 1])
         elif char == "m":
@@ -892,13 +967,24 @@ class Termcad(App):
                 raise LoadError(f"{path.name}: nothing to show in this file.")
         except LoadError as e:
             if is_confirm(e):
-                self.call_from_thread(self._ask_convert, gen, path, getattr(e, "count", None), str(e))
+                self._from_load(self._ask_convert, gen, path, getattr(e, "count", None), str(e))
             else:
-                self.call_from_thread(self._failed, gen, str(e))
+                self._from_load(self._failed, gen, str(e))
         except Exception as e:  # never show a traceback for a bad file
-            self.call_from_thread(self._failed, gen, f"{path.name}: could not open ({type(e).__name__}: {e})")
+            self._from_load(self._failed, gen, f"{path.name}: could not open ({type(e).__name__}: {e})")
         else:
-            self.call_from_thread(self._loaded, gen, model, scene, bbox)
+            self._from_load(self._loaded, gen, model, scene, bbox)
+
+    def _from_load(self, callback, *args) -> None:
+        """Hand a result to the app without waiting: call_from_thread would block forever once the app
+        has stopped (quit during a load), and the process could not exit until this thread ends."""
+        try:
+            self.post_message(FromLoad(callback, *args))
+        except RuntimeError:  # the app's loop is closed: nobody is left to show it
+            pass
+
+    def on_from_load(self, message: FromLoad) -> None:
+        message.callback(*message.args)
 
     def _failed(self, gen: int, message: str) -> None:
         if gen == self.generation:
@@ -950,7 +1036,7 @@ class Termcad(App):
         m = self.model
         if m is None:
             return Text("no file")
-        name = Text(m.path.name, Style(color=ACCENT, bold=True))
+        name = Text(clean(m.path.name), Style(color=ACCENT, bold=True))
         if m.tris is None:
             return name + "    flat preview"
         size = "empty"
@@ -971,7 +1057,7 @@ class Termcad(App):
             names = path_matches(v[6:].lstrip())[2]
             if len(names) > 1:  # ambiguous: show the candidates instead of guessing one
                 more = f"   … {len(names) - 8} more" if len(names) > 8 else ""
-                listing.update(Text("   ".join(names[:8]) + more, DESC))
+                listing.update(Text("   ".join(clean(n) for n in names[:8]) + more, DESC))
                 matches = names
         listing.display = bool(matches)
 
@@ -1022,7 +1108,7 @@ class Termcad(App):
         elif cmd == "/info":
             info = self.info_text()
             self.open_panel(lambda w: Text("\n").join(
-                [Text("INFO", HEAD)] + [Text(p, DESC) for p in info.split("  |  ")]))
+                [Text("INFO", HEAD)] + [Text(clean(p), DESC) for p in info.split("  |  ")]))
         elif cmd == "/help":
             self.open_panel(help_text)
         else:
