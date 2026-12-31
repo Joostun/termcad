@@ -40,6 +40,7 @@ from textual.widgets import Input, Static
 import threading
 
 from termcad.loaders import EXTENSIONS
+from termcad.textsafe import clean
 from termcad.sandbox import load  # parses in a watched child process (memory and time limits)
 from termcad.types import Camera, LoadError
 
@@ -298,6 +299,8 @@ def complete_path(arg: str, prefix: str) -> str | None:
     if not names:
         return None
     best = names[0] if len(names) == 1 else os.path.commonprefix(names)
+    if clean(best) != best:  # a name with control characters is never put on screen as typed text
+        return None
     return None if best == tail else prefix + head + best
 
 
@@ -566,7 +569,7 @@ class Termcad(App):
         room = width - len(right) - len(GAP)
         left = Text()
         if self.message:
-            first = self.message.partition("\n")[0]
+            first = clean(self.message.partition("\n")[0])   # file names and loader text: no escapes
             msg = Text(first, Style(bold=True, color=ACCENT) if self.error else DESC)
             msg.truncate(max(room - len(help_hint) - len(GAP), 0), overflow="ellipsis")
             if len(msg):
@@ -975,7 +978,7 @@ class Termcad(App):
         m = self.model
         if m is None:
             return Text("no file")
-        name = Text(m.path.name, Style(color=ACCENT, bold=True))
+        name = Text(clean(m.path.name), Style(color=ACCENT, bold=True))
         if m.tris is None:
             return name + "    flat preview"
         size = "empty"
@@ -996,7 +999,7 @@ class Termcad(App):
             names = path_matches(v[6:].lstrip())[2]
             if len(names) > 1:  # ambiguous: show the candidates instead of guessing one
                 more = f"   … {len(names) - 8} more" if len(names) > 8 else ""
-                listing.update(Text("   ".join(names[:8]) + more, DESC))
+                listing.update(Text("   ".join(clean(n) for n in names[:8]) + more, DESC))
                 matches = names
         listing.display = bool(matches)
 
@@ -1047,7 +1050,7 @@ class Termcad(App):
         elif cmd == "/info":
             info = self.info_text()
             self.open_panel(lambda w: Text("\n").join(
-                [Text("INFO", HEAD)] + [Text(p, DESC) for p in info.split("  |  ")]))
+                [Text("INFO", HEAD)] + [Text(clean(p), DESC) for p in info.split("  |  ")]))
         elif cmd == "/help":
             self.open_panel(help_text)
         else:

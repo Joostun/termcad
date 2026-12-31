@@ -45,3 +45,96 @@ async def test_quit_cancels_running_load(fr, monkeypatch, keys):
         time.sleep(0.01)
     assert seen.get("cancelled") is True
     assert seen["at"] - t0 < 1.0
+
+
+# ---- 5: file text on screen is cleaned, and markup in it is shown literally --------------------
+import re  # noqa: E402
+
+import numpy as np  # noqa: E402
+
+from termcad.app import CommandList, Panel  # noqa: E402
+from termcad.tree import Details, TreeView, details_text, group  # noqa: E402
+from termcad.types import Model, Node  # noqa: E402
+from tests.test_app import TRI  # noqa: E402
+
+EVIL = "e\x1b]0;pwned\x07v\x9b31mi\x1b[2Jl[bold red]x[/][/]"   # OSC title, C1 CSI, clear screen, markup
+FEVIL = EVIL.replace("/", "")                                          # the same, as a file name
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def screen_text(app) -> str:
+    strips = app.screen._compositor.render_strips()
+    return "\n".join("".join(seg.text for seg in s) for s in strips)
+
+
+def assert_safe(text: str, *literal: str) -> None:
+    assert not CONTROL.search(text.replace("\n", "")), repr(text)
+    for lit in literal:
+        assert lit in text, (lit, text)
+
+
+def evil_model(path, cancel=None):
+    path = Path(path)
+    if path.name.startswith("bad"):
+        raise LoadError(f"{path.name}: damaged {EVIL}\nsecond line")
+    tree = [Node(f"comp{EVIL}", kind="component", type=f"t{EVIL}", tris=(0, 1),
+                 details={f"k{EVIL}": f"v{EVIL}", "file": f"f{EVIL}"}),
+            Node(f"bolt{EVIL}-1", kind="component", tris=(0, 1)),
+            Node(f"bolt{EVIL}-2", kind="component", tris=(0, 1))]
+    return Model(path, tris=TRI.copy(), note=f"note {EVIL}", tree=tree)
+
+
+async def test_file_text_is_cleaned_and_literal_everywhere(fr, monkeypatch, tmp_path):
+    monkeypatch.setattr(app_mod, "load", evil_model)
+    name = f"p{FEVIL}.stl"
+    app = Termcad(name)
+    async with app.run_test(size=(200, 40)) as pilot:
+        await settle(app, pilot)
+        shown = screen_text(app)
+        assert_safe(shown, "e]0;pwnedv31mi[2Jl[bold red]x[/][/]")       # header, status (note), tree
+        assert "pe]0;pwnedv31mi[2Jl[bold red]x[][].stl" in str(app.query_one("#header").render())
+        tv = app.query_one(TreeView)
+        for i, it in enumerate(tv.rows):
+            strip = tv.row_strip(it, 28, i == 0)
+            assert_safe("".join(seg.text for seg in strip))
+        for it in tv.rows:
+            assert_safe(details_text(it).plain, "[bold red]x[/]")
+        assert "bolt" in tv.rows[1].label() and tv.rows[1].label().endswith("x2")   # grouping unchanged
+        app.run_command("/info")
+        await pilot.pause()
+        await pilot.pause()
+        assert isinstance(app.screen, Panel)
+        assert_safe(screen_text(app), "note e]0;pwned", "[bold red]x[/][/]")
+        await pilot.press("escape")
+        app.open_path(Path("bad" + FEVIL + ".stl"))
+        await settle(app, pilot)
+        assert_safe(status(app), "damaged", "[bold red]")
+        assert "second line" not in status(app)                      # still only the first line
+        # completion list: file names with control characters and markup
+        for n in (f"a{FEVIL}.stl", "a[b]c.stl", "a[x].stl"):
+            (tmp_path / n).write_bytes(b"")
+        await pilot.press("slash")
+        prompt = app.query_one("Prompt")
+        prompt.value = f"/open {tmp_path}/a"
+        await pilot.pause()
+        await pilot.pause()
+        listing = app.query_one(CommandList)
+        assert listing.display
+        assert_safe(str(listing.render()), "a[b]c.stl", "a[x].stl", "[bold red]x[][]")
+        assert_safe(screen_text(app))
+
+
+def test_completion_never_suggests_a_name_with_control_characters(tmp_path):
+    (tmp_path / f"z{FEVIL}.stl").write_bytes(b"")
+    assert app_mod.complete_path(f"{tmp_path}/z", "/open ") is None
+    (tmp_path / "y[b].stl").write_bytes(b"")
+    assert app_mod.complete_path(f"{tmp_path}/y", "/open ") == f"/open {tmp_path}/y[b].stl"
+
+
+def test_tree_labels_and_details_are_clean():
+    items = group([Node(f"n{EVIL}", type=f"T{EVIL}", details={"a": EVIL}),
+                   Node(f"c{EVIL}-1", kind="component"), Node(f"c{EVIL}-2", kind="component")], 0, None)
+    for it in items:
+        assert not CONTROL.search(it.label())
+        assert not CONTROL.search(details_text(it).plain.replace("\n", ""))
+    assert items[1].label().endswith(" x2")

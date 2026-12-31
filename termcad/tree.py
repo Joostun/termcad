@@ -24,6 +24,7 @@ from textual.strip import Strip
 from textual.widget import Widget
 from textual.widgets import Static
 
+from termcad.textsafe import clean
 from termcad.types import Node
 
 ACCENT = "#d97757"
@@ -97,6 +98,7 @@ class Item:
 
     def label(self) -> str:
         name = self.node.name if len(self.members) == 1 else base_name(self.node.name)
+        name = clean(name)  # names come from the file: no escape sequences on screen
         return f"{name} x{self.count}" if self.count > 1 else name
 
     def ranges(self) -> list[tuple[int, int]]:
@@ -161,17 +163,17 @@ def details_text(item: Item) -> Text:
     t = Text(item.label(), Style(bold=True, color=ACCENT))
     lines = [t]
     kind = n.kind if not n.type else f"{n.kind}  {n.type}"
-    lines.append(Text(kind, DIM))
+    lines.append(Text(clean(kind), DIM))
     flags = [w for w, on in (("suppressed", item.suppressed()), ("hidden", item.dim_hidden()),
                              ("approximate box", n.approx)) if on]
     if flags:
         lines.append(Text(", ".join(flags), Style(color=ACCENT)))
     if len(item.members) > 1:
-        lines.append(Text.assemble(("copies ", DIM), ", ".join(m.name for m in item.members)))
+        lines.append(Text.assemble(("copies ", DIM), ", ".join(clean(m.name) for m in item.members)))
     for k, v in (n.details or {}).items():
         if k in ("icon", "suppressed", "hidden"):
             continue
-        lines.append(Text.assemble((f"{k} ", DIM), str(v)))
+        lines.append(Text.assemble((f"{clean(k)} ", DIM), clean(v)))
     if not item.is_part():
         lines.append(Text("details only: no geometry to highlight", DIM))
     return Text("\n").join(lines)
