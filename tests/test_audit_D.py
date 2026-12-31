@@ -338,3 +338,116 @@ def test_exception_hiding_new_instance_still_exits(fake_com, tmp_path):
     m = sw.load(p)
     assert "cannot hide" in m.warnings[0]
     assert fake_com.app.names() == ["ExitApp"]
+
+
+# ---------------------------------------------------------------- review round 1: previews never reach Ghostscript
+
+EPS = (b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\n%%EndComments\n"
+       b"newpath 0 0 moveto 10 10 lineto stroke\nshowpage\n%%EOF\n")
+
+
+@pytest.fixture
+def no_ghostscript(monkeypatch):
+    """Any use of Pillow's EPS plugin (which runs `gs` from PATH) is recorded and fails."""
+    from PIL import EpsImagePlugin
+    ran = []
+
+    def ghostscript(*a, **kw):
+        ran.append(a)
+        raise OSError("Ghostscript must not run")
+    monkeypatch.setattr(EpsImagePlugin, "Ghostscript", ghostscript)
+    monkeypatch.setattr(EpsImagePlugin, "gs_binary", "gs")
+    return ran
+
+
+def test_eps_preview_never_reaches_ghostscript(no_ghostscript):
+    assert sw._decode(EPS) is None
+    assert sw._decode(sw._with_bmp_header(EPS)) is None
+    assert no_ghostscript == []
+
+
+def test_eps_in_old_ole_file_previews(tmp_path, no_ghostscript):
+    import olefile  # noqa: F401  (old-format files are OLE; build one with the EPS in both preview streams)
+    p = tmp_path / "evil.sldprt"
+    p.write_bytes(_ole({"PreviewPNG": EPS, "Preview": EPS}))
+    with pytest.raises(LoadError):
+        sw.load(p)
+    assert no_ghostscript == []
+
+
+def test_eps_preview_in_termcad_file_refused(tmp_path, no_ghostscript):
+    import zipfile
+    out = tmp_path / "x.termcad"
+    pf.write(pf.Bundle("x.sldprt", image=np.ones((4, 4))), out)
+    with zipfile.ZipFile(out, "a") as zf:
+        zf.writestr("evil.eps", EPS)
+    d = json.loads(zipfile.ZipFile(out).read(pf.JSON_NAME))
+    d["preview"] = "evil.eps"
+    fixed = tmp_path / "y.termcad"
+    with zipfile.ZipFile(out) as src, zipfile.ZipFile(fixed, "w") as dst:
+        for i in src.infolist():
+            if i.filename != pf.JSON_NAME:
+                dst.writestr(i, src.read(i))
+        dst.writestr(pf.JSON_NAME, json.dumps(d))
+    with pytest.raises(LoadError, match="preview"):
+        pf.read(fixed)
+    assert no_ghostscript == []
+
+
+def test_real_previews_still_decode():
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent / "samples"
+    files = sorted(p for p in root.rglob("*") if p.suffix.lower() in (".sldprt", ".sldasm"))
+    if not files:
+        pytest.skip("no samples/")
+    for p in files:
+        f = sw.swfile.open_file(p)
+        try:
+            assert sw._preview(f) is not None, p.name
+        finally:
+            f.close()
+
+
+def _ole(streams: dict[str, bytes]) -> bytes:
+    """A minimal OLE compound file (v3, 512-byte sectors) holding the given small root streams, each padded
+    to 4096 bytes so they live in regular sectors (no mini stream)."""
+    sec = 512
+    datas = [v.ljust(4096, b"\n") for v in streams.values()]
+    names = list(streams)
+    n_dir = 1 + len(names)
+    dir_secs = (n_dir * 128 + sec - 1) // sec
+    data_secs = [len(d) // sec for d in datas]
+    total = 1 + dir_secs + sum(data_secs)            # 1 FAT sector first
+    FREE, END, FATSEC = 0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD
+    fat = [FATSEC]
+    chain = lambda start, n: [start + i + 1 for i in range(n - 1)] + [END]   # noqa: E731
+    fat += chain(1, dir_secs)
+    starts, pos = [], 1 + dir_secs
+    for n in data_secs:
+        starts.append(pos)
+        fat += chain(pos, n)
+        pos += n
+    assert total <= 128
+    fat += [FREE] * (128 - len(fat))
+    hdr = bytearray(sec)
+    hdr[0:8] = bytes.fromhex("D0CF11E0A1B11AE1")
+    struct.pack_into("<HHHHH", hdr, 24, 0x3E, 3, 0xFFFE, 9, 6)
+    struct.pack_into("<IIIIIIII", hdr, 40, 0, 1, 1, 0, 4096, END, 0, END)
+    struct.pack_into("<I", hdr, 72, 0)
+    struct.pack_into("<I", hdr, 76, 0)
+    for i in range(1, 109):
+        struct.pack_into("<I", hdr, 76 + 4 * i, FREE)
+
+    def entry(name, typ, start, size, child=FREE, left=FREE, right=FREE):
+        e = bytearray(128)
+        u = name.encode("utf-16-le") + b"\0\0"
+        e[:len(u)] = u
+        struct.pack_into("<HBB", e, 64, len(u), typ, 1)
+        struct.pack_into("<III", e, 68, left, right, child)
+        struct.pack_into("<II", e, 116, start, size)
+        return bytes(e)
+    ents = [entry("Root Entry", 5, END, 0, child=1)]
+    for i, (nm, st, d) in enumerate(zip(names, starts, datas)):
+        ents.append(entry(nm, 2, st, len(d), right=i + 2 if i + 1 < len(names) else FREE))
+    dirs = b"".join(ents).ljust(dir_secs * sec, b"\0")
+    return bytes(hdr) + struct.pack("<128I", *fat) + dirs + b"".join(datas)

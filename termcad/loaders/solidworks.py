@@ -54,6 +54,8 @@ from termcad.types import LoadError, Model, Node
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 RECORD_SIG = swfile.RECORD_SIG             # tail of the scrambled zip-like local header
 MAX_PREVIEW = 20 * 1024 * 1024
+# Previews are PNG, or a DIB we give a BMP header. Never let Pillow guess: its EPS plugin runs Ghostscript.
+PREVIEW_FORMATS = ("PNG", "BMP", "DIB")
 MAX_COORD_M = 1e6                          # |coordinate| in metres above this is treated as damage
 BIG_ASSEMBLY = 200                         # components; more than this asks before converting
 MAX_FEATURES = 20_000                      # features walked through COM
@@ -508,7 +510,7 @@ def _with_bmp_header(dib: bytes) -> bytes:
 def _decode(blob: bytes) -> np.ndarray | None:
     from PIL import Image
     try:
-        with Image.open(io.BytesIO(blob)) as im:
+        with Image.open(io.BytesIO(blob), formats=PREVIEW_FORMATS) as im:
             if im.width * im.height > 64_000_000:   # a few bytes of PNG can claim a huge canvas
                 return None
             im.draft("RGB", (1024, 1024))

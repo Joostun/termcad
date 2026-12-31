@@ -382,7 +382,7 @@ def _parse_stl(data: bytes, name: str, entry: str) -> np.ndarray:
 def _decode_png(data: bytes, name: str) -> np.ndarray:
     from PIL import Image
     try:
-        with Image.open(io.BytesIO(data)) as im:
+        with Image.open(io.BytesIO(data), formats=("PNG",)) as im:   # never guess (EPS runs gs)
             if im.format != "PNG" or im.width * im.height > MAX_PREVIEW_PIXELS:
                 _bad(name, "preview is not a reasonable PNG")
             la = np.asarray(im.convert("LA"), dtype=np.float32)
