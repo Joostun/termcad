@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    # bash on every OS (Git Bash on Windows): GitHub runs it as "bash -eo pipefail", so a step stops at
+    # its first failing command. Windows' default pwsh would only report the last command's exit code.
+    shell: bash
+
 jobs:
   test:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
@@ -31,3 +37,4 @@ jobs:
         run: python samples/make_samples.py
       - name: Test
         run: python -m pytest -q -rs
+

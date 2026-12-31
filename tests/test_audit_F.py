@@ -79,7 +79,7 @@ def test_generator_runs_as_a_script(tmp_path):
 @pytest.mark.parametrize("path, ignored", [
     ("samples/3DBenchy.stl", True),
     ("samples/OrcaBadge.3mf", True),
-    ("samples/codestack/sub/part.SLDPRT", True),
+    ("samples/some_download/sub/part.SLDPRT", True),
     ("samples/cube.stl", True),                                  # generated output is not committed either
     ("samples/make_samples.py", False),
 ])
@@ -124,3 +124,11 @@ def test_ci_workflow_matrix():
     assert set(m["python-version"]) == {"3.11", "3.12"}
     runs = " ".join(s.get("run", "") for s in job["steps"])
     assert ".[test]" in runs and "samples/make_samples.py" in runs and "pytest" in runs
+
+
+def test_ci_steps_stop_at_the_first_failing_command():
+    # GitHub runs shell: bash as "bash -eo pipefail"; Windows' default pwsh only reports the last exit code.
+    wf = workflow()
+    assert wf["defaults"]["run"]["shell"] == "bash"
+    for job in wf["jobs"].values():
+        assert all(s.get("shell", "bash") == "bash" for s in job["steps"])
