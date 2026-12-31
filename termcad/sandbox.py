@@ -10,12 +10,14 @@ Every POLL seconds the parent sums the RSS of the child and all its descendants 
 whole tree when it passes `mem_limit` (default min(25% of system RAM, 4 GB)), when `timeout` seconds
 pass, or when `cancel` (a threading.Event, e.g. set by Esc) is set. Errors come back as LoadError with a message for the status line.
 
-Stopping politely (cancel and timeout; a memory breach always kills at once). On Windows (POLITE_STOP) a SolidWorks load (.sldprt,
+Stopping politely (cancel, timeout, and any exception in the parent such as KeyboardInterrupt from
+Ctrl+C; a memory breach always kills at once). On Windows (POLITE_STOP) a SolidWorks load (.sldprt,
 .sldasm) may be driving SolidWorks itself, which should close its documents and restore its settings, so
 instead of killing it the parent asks it to stop (termcad.stopping.request_stop on its load folder; the
 loader sees stopping.stop_requested()) and kills it only if it is still running `stop_grace` seconds later
 (default STOP_GRACE = 10 s). Any other file, and SolidWorks files elsewhere (no SolidWorks to clean up,
-only the file parser), is killed at once.
+only the file parser), is killed at once. An exception other than LoadError (e.g. KeyboardInterrupt) is
+re-raised at once, the stop going on in the background as for a cancel.
   - cancel: load_isolated raises LoadError("Load cancelled.") promptly (within one POLL), never after the
     grace period. The wait-then-kill goes on in a daemon thread ("termcad-stop"), which also still kills at
     once on a memory breach and removes the load folder once the child has exited. Being a daemon, it never
@@ -377,7 +379,7 @@ def load_isolated(path, cancel: threading.Event | None = None, mem_limit: int | 
     peak = 0
     proc = ps = None
     stop_at = None          # when the child was asked to stop after the timeout
-    detached = False        # a cancel handed the child (and its folder) to _stop_later
+    detached = False        # the child (and its folder) was handed to _stop_later
     stats = {"peak_child_rss": 0, "seconds": 0.0, "outcome": ""}
     result_file = os.path.join(outdir, "result.pkl")
     try:
@@ -405,14 +407,9 @@ def load_isolated(path, cancel: threading.Event | None = None, mem_limit: int | 
             now = time.monotonic()
             if cancel is not None and cancel.is_set():
                 stats["outcome"] = "cancelled"
-                if polite:
-                    stopping.request_stop(outdir)
-                    left = stop_grace if stop_at is None else max(0.0, stop_at + stop_grace - now)
-                    _stop_later(proc, ps, outdir, limit, left)
-                    detached = True
-                else:
+                if not polite:
                     _kill_tree(proc)
-                raise LoadError("Load cancelled.")
+                raise LoadError("Load cancelled.")       # a polite child is handed over in `finally`
             if stop_at is None and now - start > timeout:
                 stats["outcome"] = "timeout"
                 if not polite:
@@ -458,7 +455,13 @@ def load_isolated(path, cancel: threading.Event | None = None, mem_limit: int | 
         return model
     finally:
         if not detached and proc is not None and proc.poll() is None:
-            _kill_tree(proc)
+            if polite:      # e.g. KeyboardInterrupt (Ctrl+C in the CLI): let SolidWorks clean up too
+                stopping.request_stop(outdir)
+                left = stop_grace if stop_at is None else max(0.0, stop_at + stop_grace - time.monotonic())
+                _stop_later(proc, ps, outdir, limit, left)
+                detached = True
+            else:
+                _kill_tree(proc)
         stats["peak_child_rss"] = peak
         stats["seconds"] = time.monotonic() - start
         last_stats.clear()

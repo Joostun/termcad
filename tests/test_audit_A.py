@@ -391,3 +391,33 @@ def test_orphaned_child_enforces_memory_limit_itself(tmp_path, tmpd):
     assert wait_for(lambda: not alive(pid), 10), "orphaned child ran past its memory limit"
     assert not Path(str(p) + ".reached").exists()
     assert wait_for(lambda: no_folders(tmpd), 5)
+
+
+def interrupt_when_started(p, box):
+    import _thread
+
+    def run():
+        box["pid"] = child_pid(p)
+        _thread.interrupt_main()
+    threading.Thread(target=run, daemon=True).start()
+
+
+def test_ctrl_c_takes_the_polite_path(tmp_path, tmpd, polite):
+    p = tmp_path / "x.sldasm"
+    box = {}
+    interrupt_when_started(p, box)
+    with pytest.raises(KeyboardInterrupt):
+        sandbox.load_isolated(p, _target=T + "polite", stop_grace=5)
+    assert wait_for(lambda: Path(str(p) + ".cleaned").exists(), 5)
+    assert wait_for(lambda: not alive(box["pid"]), 5)
+    assert wait_for(lambda: no_folders(tmpd), 5)
+
+
+def test_ctrl_c_kills_at_once_when_not_polite(tmp_path, tmpd, monkeypatch):
+    monkeypatch.setattr(sandbox, "POLITE_STOP", False)
+    p = tmp_path / "x.sldasm"
+    box = {}
+    interrupt_when_started(p, box)
+    with pytest.raises(KeyboardInterrupt):
+        sandbox.load_isolated(p, _target=T + "polite")
+    assert not alive(box["pid"]) and no_folders(tmpd)
