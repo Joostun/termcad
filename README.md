@@ -33,6 +33,7 @@ partty respects [`NO_COLOR`](https://no-color.org): the interactive viewer goes 
 | `w` `a` `s` `d` | Pan |
 | `1`–`7` | Front, back, left, right, top, bottom, iso |
 | `m` | Next style (`ascii`, `color`, `code`, `blocks`) |
+| `x` | Show / hide the X/Y/Z axis marker |
 | `r` | Reset view |
 | `[` / `]` | Previous / next part in the folder |
 | `/` | Go to the prompt |

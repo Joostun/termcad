@@ -44,6 +44,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--color", action="store_true", help="with --print: add truecolor escapes (plain text otherwise)")
     p.add_argument("--view", default="iso", choices=list(VIEWS))
     p.add_argument("--size", help="COLSxROWS (default: terminal size)")
+    p.add_argument("--no-axes", action="store_true", help="with --print: leave out the X/Y/Z marker")
     a = p.parse_args(argv)
 
     from partty import render
@@ -79,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
         yaw, pitch = VIEWS[a.view]
         cam = Camera(yaw=yaw, pitch=pitch)
         source = render.Scene(model.tris, model.colors) if model.tris is not None else model.image
-        frame = render.draw(source, cam, cols, rows, a.style)
+        frame = render.draw(source, cam, cols, rows, a.style, axes=not a.no_axes)
     except LoadError as e:
         print(f"partty: {e}", file=sys.stderr)
         return 1

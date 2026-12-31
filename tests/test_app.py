@@ -21,8 +21,9 @@ class FakeRender:
         self.draws = 0
         self.Scene = lambda tris, colors=None: SimpleNamespace(n=len(tris))
 
-    def draw(self, source, camera, cols, rows, style):
+    def draw(self, source, camera, cols, rows, style, axes=False):
         self.draws += 1
+        self.axes = axes
         chars = np.full((rows, cols), "#", dtype="<U1")
         fg = np.zeros((rows, cols, 3), np.uint8)
         fg[:, : cols // 2] = 200
@@ -273,3 +274,16 @@ async def test_colour_hint_and_accent_errors(fr, monkeypatch):
         await settle(app, pilot)
         assert app.error and "damaged" in status(app)
         assert "/style color" in status(app)               # old part kept, hint kept
+
+
+async def test_x_toggles_axes_without_extra_redraws(fr):
+    app = Partty("part.stl")
+    async with app.run_test(size=(80, 30)) as pilot:
+        await settle(app, pilot)
+        assert fr.axes is True
+        n = fr.draws
+        await pilot.press("x")
+        await pilot.pause()
+        assert fr.axes is False and fr.draws == n + 1     # one key, one frame
+        await pilot.pause(0.5)
+        assert fr.draws == n + 1

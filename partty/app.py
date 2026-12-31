@@ -36,7 +36,7 @@ VIEWS = {
 COMMANDS = ("/open", "/view", "/style", "/info", "/help", "/quit")
 HELP = """\
 arrows turn 5°   shift+arrows 45°   drag turn   + - wheel zoom   w a s d pan
-1-7 front back left right top bottom iso   m style   r reset   [ ] prev/next file
+1-7 front back left right top bottom iso   m style   x axes   r reset   [ ] prev/next file
 /open <path>  /view <name>  /style <name>  /info  /help  /quit   (or paste a path)"""
 
 
@@ -105,7 +105,8 @@ def frame_to_strips(frame) -> list[Strip]:
                 fg = bg = None
                 i = 0
                 if frame.fg is not None:
-                    fg = "rgb({},{},{})".format(*k[:3].tolist())
+                    if k[:3].tolist() != [255, 255, 255]:  # white = the terminal's own text colour
+                        fg = "rgb({},{},{})".format(*k[:3].tolist())
                     i = 3
                 if frame.bg is not None:
                     bg = "rgb({},{},{})".format(*k[i:i + 3].tolist())
@@ -257,6 +258,7 @@ class Partty(App):
         self.current: Path | None = None  # last file asked for, for [ / ] browsing
         self.message = ""
         self.error = False  # message is an error: shown in the accent colour
+        self.axes = True    # X/Y/Z marker in the corner; x toggles
         self.generation = 0
         self._pending = False
 
@@ -288,7 +290,7 @@ class Partty(App):
         source = self.scene if self.scene is not None else (self.model.image if self.model else None)
         if source is not None and cols > 0 and rows > 0:
             try:
-                view.strips = frame_to_strips(render.draw(source, self.camera, cols, rows, self.style))
+                view.strips = frame_to_strips(render.draw(source, self.camera, cols, rows, self.style, axes=self.axes))
             except Exception as e:  # a renderer bug must not crash the viewer
                 self.message, self.error = f"draw failed: {e}", True
         view.refresh()
@@ -368,6 +370,9 @@ class Partty(App):
         elif char == "m":
             styles = list(render.STYLES)
             self.set_style(styles[(styles.index(self.style) + 1) % len(styles)] if self.style in styles else styles[0])
+        elif char == "x":
+            self.axes = not self.axes
+            self.request_render()
         elif char == "r":
             self.camera = Camera()
             self.message = ""
