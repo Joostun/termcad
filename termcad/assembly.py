@@ -325,6 +325,7 @@ def build(top: AsmDef, parts: dict[str, PartDef], asms: dict[str, AsmDef], path:
                 how[k] = "box"
         weight = {k: counts[k] * _area(parts[k].bbox) for k in meshy}
         remaining = sum(weight.values())
+        simplified: list[str] = []
         for k in sorted(meshy, key=lambda k: weight[k]):
             share = free * weight[k] / remaining if remaining > 0 else 0
             remaining -= weight[k]
@@ -335,7 +336,11 @@ def build(top: AsmDef, parts: dict[str, PartDef], asms: dict[str, AsmDef], path:
                     continue
                 per_copy = BOX_TRIS          # no box to fall back on: a 12-triangle sketch of the mesh
             try:
-                tris = simplify(_load_mesh(mesh_file[k]), per_copy)   # simplified before the next load
+                loaded = _load_mesh(mesh_file[k])
+                tris = simplify(loaded, per_copy)                      # simplified before the next load
+                if len(tris) < len(loaded):
+                    simplified.append(k)
+                del loaded
             except LoadError as e:
                 warnings.append(f"Could not load {mesh_file[k].name}: {e}")
                 how[k] = "box" if boxable(parts[k]) else "none"
@@ -343,6 +348,11 @@ def build(top: AsmDef, parts: dict[str, PartDef], asms: dict[str, AsmDef], path:
             geom[k] = tris
             how[k] = "mesh"
             free -= (len(tris) - BOX_TRIS) * counts[k]
+        if simplified:
+            n = len(simplified)
+            names = sorted(parts[k].name for k in simplified)
+            warnings.append(f"{n:,} part{'s' * (n != 1)} simplified to fit the {budget // 1000}k triangle budget: "
+                            + ", ".join(names[:5]) + (" …" if n > 5 else ""))
         small = [k for k in how if how[k] == "budget box"]
         if small:
             n = sum(counts[k] for k in small)

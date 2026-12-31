@@ -54,6 +54,8 @@ from termcad.types import LoadError, Model, Node
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 RECORD_SIG = swfile.RECORD_SIG             # tail of the scrambled zip-like local header
 MAX_PREVIEW = 20 * 1024 * 1024
+# Previews are PNG, or a DIB we give a BMP header. Never let Pillow guess: its EPS plugin runs Ghostscript.
+PREVIEW_FORMATS = ("PNG", "BMP", "DIB")
 MAX_COORD_M = 1e6                          # |coordinate| in metres above this is treated as damage
 BIG_ASSEMBLY = 200                         # components; more than this asks before converting
 MAX_FEATURES = 20_000                      # features walked through COM
@@ -508,7 +510,7 @@ def _with_bmp_header(dib: bytes) -> bytes:
 def _decode(blob: bytes) -> np.ndarray | None:
     from PIL import Image
     try:
-        with Image.open(io.BytesIO(blob)) as im:
+        with Image.open(io.BytesIO(blob), formats=PREVIEW_FORMATS) as im:
             if im.width * im.height > 64_000_000:   # a few bytes of PNG can claim a huge canvas
                 return None
             im.draft("RGB", (1024, 1024))
@@ -1036,6 +1038,18 @@ def _com_assembly(app, com: _Com, doc, path: Path) -> pf.Bundle:
 
 # ---------------------------------------------------------------- termcad export (runs in the sandbox child)
 
+_PER_COPY = re.compile(r"\(\d[\d,]* triangles per copy\)")
+
+
+def _fix_per_copy(nodes) -> None:
+    """After simplifying, the tree's '(N triangles per copy)' details follow the (remapped) ranges."""
+    for n in nodes:
+        g = n.details.get("geometry")
+        if g and n.tris is not None and n.count >= 1 and _PER_COPY.search(g):
+            n.details["geometry"] = _PER_COPY.sub(f"({(n.tris[1] - n.tris[0]) // n.count} triangles per copy)", g)
+        _fix_per_copy(n.children)
+
+
 def fit_file_limit(b: pf.Bundle, limit: int | None = None) -> None:
     """Simplify the bundle's meshes (in place, with a warning) if together they hold more triangles than
     a .termcad file may (termcad_file.MAX_MESH_TRIS); otherwise leave every triangle as it is."""
@@ -1055,6 +1069,7 @@ def fit_file_limit(b: pf.Bundle, limit: int | None = None) -> None:
                 for name, t in b.meshes]
     if b.tree is not None:          # tree ranges index the combined mesh: move them to the smaller one
         pf._remap(b.tree, old_start, old_end, *ranges(), int(old_end[-1]) if len(old_end) else 0)
+        _fix_per_copy(b.tree)
     b.warnings.append(f"Meshes simplified from {total:,} to {sum(len(t) for _, t in b.meshes):,} triangles "
                       f"(a .termcad file holds at most {limit:,})")
 

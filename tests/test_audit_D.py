@@ -338,3 +338,247 @@ def test_exception_hiding_new_instance_still_exits(fake_com, tmp_path):
     m = sw.load(p)
     assert "cannot hide" in m.warnings[0]
     assert fake_com.app.names() == ["ExitApp"]
+
+
+# ---------------------------------------------------------------- review round 1: previews never reach Ghostscript
+
+EPS = (b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\n%%EndComments\n"
+       b"newpath 0 0 moveto 10 10 lineto stroke\nshowpage\n%%EOF\n")
+
+
+@pytest.fixture
+def no_ghostscript(monkeypatch):
+    """Any use of Pillow's EPS plugin (which runs `gs` from PATH) is recorded and fails."""
+    from PIL import EpsImagePlugin
+    ran = []
+
+    def ghostscript(*a, **kw):
+        ran.append(a)
+        raise OSError("Ghostscript must not run")
+    monkeypatch.setattr(EpsImagePlugin, "Ghostscript", ghostscript)
+    monkeypatch.setattr(EpsImagePlugin, "gs_binary", "gs")
+    return ran
+
+
+def test_eps_preview_never_reaches_ghostscript(no_ghostscript):
+    assert sw._decode(EPS) is None
+    assert sw._decode(sw._with_bmp_header(EPS)) is None
+    assert no_ghostscript == []
+
+
+def test_eps_in_old_ole_file_previews(tmp_path, no_ghostscript):
+    import olefile  # noqa: F401  (old-format files are OLE; build one with the EPS in both preview streams)
+    p = tmp_path / "evil.sldprt"
+    p.write_bytes(_ole({"PreviewPNG": EPS, "Preview": EPS}))
+    with pytest.raises(LoadError):
+        sw.load(p)
+    assert no_ghostscript == []
+
+
+def test_eps_preview_in_termcad_file_refused(tmp_path, no_ghostscript):
+    import zipfile
+    out = tmp_path / "x.termcad"
+    pf.write(pf.Bundle("x.sldprt", image=np.ones((4, 4))), out)
+    with zipfile.ZipFile(out, "a") as zf:
+        zf.writestr("evil.eps", EPS)
+    d = json.loads(zipfile.ZipFile(out).read(pf.JSON_NAME))
+    d["preview"] = "evil.eps"
+    fixed = tmp_path / "y.termcad"
+    with zipfile.ZipFile(out) as src, zipfile.ZipFile(fixed, "w") as dst:
+        for i in src.infolist():
+            if i.filename != pf.JSON_NAME:
+                dst.writestr(i, src.read(i))
+        dst.writestr(pf.JSON_NAME, json.dumps(d))
+    with pytest.raises(LoadError, match="preview"):
+        pf.read(fixed)
+    assert no_ghostscript == []
+
+
+def test_real_previews_still_decode():
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent / "samples"
+    files = sorted(p for p in root.rglob("*") if p.suffix.lower() in (".sldprt", ".sldasm"))
+    if not files:
+        pytest.skip("no samples/")
+    for p in files:
+        f = sw.swfile.open_file(p)
+        try:
+            assert sw._preview(f) is not None, p.name
+        finally:
+            f.close()
+
+
+def _ole(streams: dict[str, bytes]) -> bytes:
+    """A minimal OLE compound file (v3, 512-byte sectors) holding the given small root streams, each padded
+    to 4096 bytes so they live in regular sectors (no mini stream)."""
+    sec = 512
+    datas = [v.ljust(4096, b"\n") for v in streams.values()]
+    names = list(streams)
+    n_dir = 1 + len(names)
+    dir_secs = (n_dir * 128 + sec - 1) // sec
+    data_secs = [len(d) // sec for d in datas]
+    total = 1 + dir_secs + sum(data_secs)            # 1 FAT sector first
+    FREE, END, FATSEC = 0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD
+    fat = [FATSEC]
+    chain = lambda start, n: [start + i + 1 for i in range(n - 1)] + [END]   # noqa: E731
+    fat += chain(1, dir_secs)
+    starts, pos = [], 1 + dir_secs
+    for n in data_secs:
+        starts.append(pos)
+        fat += chain(pos, n)
+        pos += n
+    assert total <= 128
+    fat += [FREE] * (128 - len(fat))
+    hdr = bytearray(sec)
+    hdr[0:8] = bytes.fromhex("D0CF11E0A1B11AE1")
+    struct.pack_into("<HHHHH", hdr, 24, 0x3E, 3, 0xFFFE, 9, 6)
+    struct.pack_into("<IIIIIIII", hdr, 40, 0, 1, 1, 0, 4096, END, 0, END)
+    struct.pack_into("<I", hdr, 72, 0)
+    struct.pack_into("<I", hdr, 76, 0)
+    for i in range(1, 109):
+        struct.pack_into("<I", hdr, 76 + 4 * i, FREE)
+
+    def entry(name, typ, start, size, child=FREE, left=FREE, right=FREE):
+        e = bytearray(128)
+        u = name.encode("utf-16-le") + b"\0\0"
+        e[:len(u)] = u
+        struct.pack_into("<HBB", e, 64, len(u), typ, 1)
+        struct.pack_into("<III", e, 68, left, right, child)
+        struct.pack_into("<II", e, 116, start, size)
+        return bytes(e)
+    ents = [entry("Root Entry", 5, END, 0, child=1)]
+    for i, (nm, st, d) in enumerate(zip(names, starts, datas)):
+        ents.append(entry(nm, 2, st, len(d), right=i + 2 if i + 1 < len(names) else FREE))
+    dirs = b"".join(ents).ljust(dir_secs * sec, b"\0")
+    return bytes(hdr) + struct.pack("<128I", *fat) + dirs + b"".join(datas)
+
+
+# ---------------------------------------------------------------- review round 1: drawing-budget messages and ranges
+
+def boxes_bundle(copies: int):
+    from termcad.types import Node
+    box = assembly.box_tris(np.array([[0, 0, 0], [5, 5, 5.]]))
+    insts = []
+    for i in range(copies):
+        m = np.eye(4)
+        m[3, :3] = i * 10, 0, 0
+        insts.append((0, m))
+    return pf.Bundle("Boxes.SLDASM", tree=[Node("Box", kind="component", count=copies, tris=(0, 12 * copies)),
+                                           Node("Last", kind="component", tris=(12 * copies - 12, 12 * copies))],
+                     meshes=[("Box", box)], instances=insts)
+
+
+def test_budget_drops_copies_without_claiming_simplification():
+    m = pf.to_model(boxes_bundle(100), "Boxes.SLDASM", budget=1000)     # 1200 triangles of 12-triangle boxes
+    assert len(m.tris) == 996
+    assert m.warnings == ["17 components not drawn (over 1k triangle budget)"]
+    assert m.tree[0].tris == (0, 996) and "over triangle budget" in m.tree[0].details["not drawn"]
+    assert m.tree[1].tris is None and m.tree[1].details["not drawn"] == "over triangle budget"
+
+
+def test_budget_simplification_still_said():
+    t = dense(2000, 7)
+    bun = pf.Bundle("x.sldprt", meshes=[("p", t)], instances=[(0, np.eye(4))])
+    m = pf.to_model(bun, "x.sldprt", budget=1000)
+    assert len(m.tris) <= 1000 and m.warnings == ["Meshes simplified to fit the 1k triangle budget"]
+
+
+def test_viewing_assembly_says_when_the_planner_simplifies(tmp_path):
+    src, _ = big_direct_asm(tmp_path)
+    m = sw.load(src)
+    assert len(m.tris) <= assembly.TOTAL_TRIS
+    assert "2 parts simplified to fit the 150k triangle budget: a, c" in m.warnings
+
+
+def test_small_assembly_view_has_no_simplification_warning(tmp_path):
+    write_stl(tmp_path / "a.stl", dense(100, 8))
+    models = [{"id": "2", "name": "a", "bbox": "0 0 0 0.05 0.05 0.05"},
+              {"id": "1", "name": "asm", "refs": [{"name": "a", "num": 1, "model": "2"}]}]
+    p = b.write(tmp_path / "s.sldasm", b.record(sw.COMPONENT_TREE, b.component_tree(models, "1")))
+    m = sw.load(p)
+    assert len(m.tris) == 100 and not [w for w in m.warnings if "simplified" in w]
+
+
+def test_fit_file_limit_updates_triangles_per_copy(tmp_path, monkeypatch):
+    import re
+    src, _ = big_direct_asm(tmp_path)
+    full = sw.bundle(src, full=True)
+    assert [n.details["geometry"] for n in full.tree] == [f"a.stl ({BIG} triangles per copy)",
+                                                          f"c.stl ({BIG} triangles per copy)"]
+    sw.fit_file_limit(full, limit=100_000)
+    sizes = {name: len(t) for name, t in full.meshes}
+    for n in full.tree:
+        per = int(re.search(r"\((\d+) triangles per copy\)", n.details["geometry"]).group(1))
+        assert per == sizes[n.name.split("-")[0]] < BIG and n.tris[1] - n.tris[0] == per * n.count
+
+
+# ---------------------------------------------------------------- review round 1: absolute caps in swtess.decode
+
+def chain(size: int, pad: int) -> bytes:
+    """Units of an int strip array [3] then a float-xyz header claiming 3 vertices (the next unit's bytes)."""
+    unit = struct.pack("<4i", 4, 8, 2, 1) + struct.pack("<i", 3) + struct.pack("<4i", 12, 100, 2, 3) + bytes(pad)
+    return unit * (size // len(unit)) + bytes(64)
+
+
+@pytest.mark.parametrize("pad", [0, 8])          # before: 0.63 s and 0.55 s
+def test_chain_of_tiny_faces_is_fast(pad):
+    t = time.perf_counter()
+    try:
+        tris, skipped = swtess.decode(chain(SIZE, pad))
+        assert skipped == 0 and len(tris) == 0                 # the claimed vertices are all zero: degenerate
+    except ValueError as e:
+        assert "overlap" in str(e)
+    assert time.perf_counter() - t < 0.5
+
+
+def test_big_chain_hits_the_array_cap_quickly():
+    t = time.perf_counter()                                    # 24 MB: before, 5.6 s and over 600 MB
+    with pytest.raises(ValueError, match="more than 400,000 arrays"):
+        swtess.decode(chain(24_000_000, 8))
+    assert time.perf_counter() - t < 1.0
+
+
+def test_caps_do_not_depend_on_record_size(monkeypatch):
+    monkeypatch.setattr(swtess, "MAX_WORK_BYTES", 1 << 20)     # the absolute work cap wins over 4x the size
+    blob = overlapping_headers(100_000) + bytes(8_000_000)
+    with pytest.raises(ValueError, match="overlap"):
+        swtess.decode(blob)
+    monkeypatch.setattr(swtess, "MAX_TRIS", 1000)
+    one = (struct.pack("<4i", 4, 8, 2, 1) + struct.pack("<i", 3) + struct.pack("<4i", 12, 100, 2, 3)
+           + np.array([[0, 0, 0], [.01, 0, 0], [0, .01, 0]], "<f4").tobytes())
+    with pytest.raises(ValueError, match="more than 1,000 triangles"):
+        swtess.decode(one * 1001)
+
+
+def test_batches_match_face_by_face_decoding(monkeypatch):
+    """Faces of several sizes, strips, odd alignments, damaged and degenerate faces and normals, decoded with
+    tiny batches and with one batch, give the same triangles as decoding each face on its own."""
+    rng = np.random.default_rng(3)
+
+    def f3(p):
+        p = np.asarray(p, np.float32)
+        return struct.pack("<4i", 12, 100, 2, len(p)) + p.tobytes()
+
+    def ints(v):
+        return struct.pack("<4i", 4, 8, 2, len(v)) + np.asarray(v, "<i4").tobytes()
+
+    faces, blob = [], b""
+    for k in range(60):
+        ls = [int(x) for x in rng.integers(3, 9, rng.integers(1, 4))]
+        pos = rng.random((sum(ls), 3)) * 0.05
+        if k % 13 == 0:
+            pos[0, 1] = np.nan                                   # damaged: not drawn, not counted
+        if k % 17 == 0:
+            pos[:] = pos[:1]                                     # degenerate: dropped
+        nrm = rng.normal(size=pos.shape)
+        nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)
+        piece = ints(ls) + bytes(int(rng.integers(0, 4))) + f3(pos) + f3(nrm) + bytes(int(rng.integers(0, 7)))
+        faces.append(piece)
+        blob += piece
+    blob += ints([5]) + f3(rng.random((4, 3)))                   # no matching strips: skipped
+    want = [swtess.decode(f)[0] for f in faces]
+    want = np.concatenate([w for w in want if len(w)])
+    for chunk in (1, 7, 1 << 20):
+        monkeypatch.setattr(swtess, "CHUNK", chunk)
+        got, skipped = swtess.decode(blob)
+        assert skipped == 1 and got.dtype == np.float64 and np.array_equal(got, want)
