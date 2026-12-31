@@ -177,7 +177,28 @@ def _spawn(outdir: str) -> subprocess.Popen:
         kw["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kw["start_new_session"] = True      # no terminal signals (Ctrl-C, resize) and no terminal reads
-    return subprocess.Popen([sys.executable, "-c", _BOOT, outdir], **kw)
+    # -P: don't put the working directory (or the script's folder) on the child's sys.path, so a
+    # json.py or numpy.py planted next to a downloaded part is never imported.
+    return subprocess.Popen([sys.executable, "-P", "-c", _BOOT, outdir], **kw)
+
+
+def _child_sys_path() -> list[str]:
+    """The parent's sys.path for the child, minus '' and the working directory (`python -m termcad`
+    adds it), plus the folder termcad itself is imported from, so the child can always import it."""
+    import termcad
+    cwd = os.path.realpath(os.getcwd())
+    home = os.path.dirname(os.path.dirname(os.path.realpath(termcad.__file__)))
+    out = [home]
+    for p in sys.path:
+        if not p or p in out:
+            continue
+        try:
+            if os.path.realpath(p) == cwd and os.path.realpath(p) != home:
+                continue
+        except OSError:
+            continue
+        out.append(p)
+    return out
 
 
 def load_isolated(path, cancel: threading.Event | None = None, mem_limit: int | None = None,
@@ -192,7 +213,7 @@ def load_isolated(path, cancel: threading.Event | None = None, mem_limit: int | 
     result_file = os.path.join(outdir, "result.pkl")
     try:
         with open(os.path.join(outdir, "spec.json"), "w", encoding="utf-8") as f:
-            json.dump({"target": _target, "path": str(path), "sys_path": [p for p in sys.path if p],
+            json.dump({"target": _target, "path": str(path), "sys_path": _child_sys_path(),
                        "opts": dict(opts or {})}, f)
         proc = _spawn(outdir)
         try:
