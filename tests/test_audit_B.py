@@ -1,4 +1,4 @@
-"""Audit lane B (render): item 2 (bounded raster work per frame)."""
+"""Audit lane B (render): item 2 (bounded raster work per frame) and item 10a (fast / full detail)."""
 import os
 import subprocess
 import sys
@@ -140,7 +140,8 @@ def test_normal_parts_are_never_partial(style):
         scene = Scene(tris)
         for cam in (Camera(), Camera(yaw=123, pitch=45, zoom=8), Camera(zoom=0.3), Camera(pan_x=0.4)):
             for size in ((120, 40), (300, 90)):
-                assert not draw(scene, cam, *size, style).partial
+                for detail in render.DETAILS:
+                    assert not draw(scene, cam, *size, style, detail=detail).partial
 
 
 def test_pieces_helper():
@@ -150,3 +151,91 @@ def test_pieces_helper():
     assert render._pieces(np.cumsum([3, 0, 0, 3]), 100, 3) == ([(0, 3)], True)
     assert render._pieces(np.cumsum([5]), 6, 4) == ([], True)
     assert render._pieces(np.zeros(0, np.int64), 6, 4) == ([], False)
+
+
+# ---------------------------------------------------------------- item 10a: fast / full detail
+
+@pytest.fixture
+def small_limits(monkeypatch):
+    """A 4,800-triangle torus counts as 'big': the fast mesh is decimated to about 1,500."""
+    monkeypatch.setattr(render, "MAX_TRIS", 1_500)
+    return torus(80, 30)
+
+
+def test_scene_keeps_full_and_fast_meshes(small_limits):
+    tris = small_limits
+    scene = Scene(tris)
+    assert scene.full.n == len(tris) and 0.6 * 1_500 <= scene.fast.n <= 1.05 * 1_500
+    assert scene.mesh("full") is scene.full and scene.mesh("fast") is scene.fast
+    assert scene.n == scene.fast.n and (scene.src == scene.fast.src).all()   # Scene's own = fast, as before
+    assert (scene.full.src == np.arange(len(tris))).all()
+    small = Scene(box())
+    assert small.full is small.fast
+    with pytest.raises(ValueError):
+        scene.mesh("medium")
+    with pytest.raises(ValueError):
+        draw(scene, Camera(), 40, 20, detail="medium")
+
+
+@pytest.mark.parametrize("style", STYLES)
+def test_full_detail_draws_every_triangle(style, small_limits, monkeypatch):
+    tris = small_limits
+    scene = Scene(tris)
+    monkeypatch.setattr(render, "MAX_TRIS", 10**9)
+    undecimated = Scene(tris)
+    for cam in (Camera(), Camera(yaw=50, pitch=-30, zoom=2)):
+        a = draw(scene, cam, 120, 40, style, detail="full")
+        b = draw(undecimated, cam, 120, 40, style)
+        assert (a.chars == b.chars).all()
+        assert draw(scene, cam, 120, 40, style).chars.tolist() == draw(scene, cam, 120, 40, style,
+                                                                       detail="fast").chars.tolist()
+
+
+def test_hidden_and_highlight_ranges_in_both_details(small_limits):
+    tris = small_limits
+    n = len(tris)
+    right = tris[:, :, 0].mean(1) > 0
+    order = np.argsort(~right, kind="stable")              # the right half first, as one component
+    tris = tris[order]
+    k = int(right.sum())
+    scene = Scene(tris)
+    for detail in render.DETAILS:
+        mesh = scene.mesh(detail)
+        mask = scene.select((0, k), detail=detail)
+        assert (mask == (mesh.src < k)).all() and mask.any() and not mask.all()
+        cam = Camera(yaw=0, pitch=90)
+        hidden = draw(scene, cam, 120, 40, "ascii", hidden=(0, k), detail=detail)
+        full = draw(scene, cam, 120, 40, "ascii", detail=detail)
+        cols = np.flatnonzero((hidden.chars != " ").any(0))
+        assert cols.max() < 64 and (full.chars[:, 70:] != " ").any()    # only the left half remains
+        lit = draw(scene, cam, 120, 40, "ascii", highlight=(0, k), detail=detail)
+        hot = (np.abs(lit.fg.astype(int) - render.HIGHLIGHT_RGB).sum(-1) < 120) & (lit.chars != " ")
+        assert hot[:, 70:].any() and not hot[:, :50].any()
+        assert len(mesh.select([(0, 10), (n - 10, n)])) == mesh.n
+
+
+def test_full_mesh_is_capped(monkeypatch):
+    monkeypatch.setattr(render, "MAX_TRIS", 1_000)
+    monkeypatch.setattr(render, "FULL_MAX_TRIS", 3_000)
+    scene = Scene(torus(80, 40))                              # 6,400
+    assert scene.fast.n <= 1_050 and 0.6 * 3_000 <= scene.full.n <= 3_150
+    assert scene.full.src.max() < 6_400
+
+
+def test_fit_and_focus_measure_the_full_mesh(small_limits):
+    scene = Scene(small_limits)
+    z = render.fit_zoom(scene, Camera(), 120, 40)
+    p = scene.full.points @ render._rotation(Camera().yaw, Camera().pitch).T
+    w, h = 240, 160
+    assert z == pytest.approx(min(render.FIT * w / 2 / (np.abs(p[:, 0]).max() * h / 2),
+                                  render.FIT * h / 2 / (np.abs(p[:, 2]).max() * h / 2)))
+    assert render.focus(scene, Camera(), 120, 40, (0, 100)) is not None
+
+
+def test_detail_is_a_keyword_of_draw_and_accepted_for_flat_images():
+    import inspect
+    assert inspect.signature(draw).parameters["detail"].default == "fast"
+    img = np.full((10, 20), 0.5)
+    for detail in render.DETAILS:
+        f = draw(img, Camera(), 40, 10, "ascii", detail=detail)
+        assert (f.chars != " ").any() and f.partial is False
