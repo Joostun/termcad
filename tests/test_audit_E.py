@@ -208,10 +208,10 @@ def dr(monkeypatch):
     return r
 
 
-async def quiet(pilot, r, seconds=0.6):
+async def quiet(pilot, r, seconds=None):
     """Wait past the settle delay; return the frames drawn meanwhile."""
     n = len(r.details)
-    await pilot.pause(seconds)
+    await pilot.pause(app_mod.SETTLE + 0.4 if seconds is None else seconds)
     return r.details[n:]
 
 
@@ -414,3 +414,20 @@ async def test_a_crash_during_a_load_cancels_it(monkeypatch):
             app.call_later(lambda: 1 / 0)
             await pilot.pause(0.5)
     assert seen["cancel"].is_set()
+
+
+@pytest.mark.parametrize("initial", [0.375, 0.5])       # macOS and Windows default key-repeat delays
+async def test_holding_a_key_with_os_repeat_delay_draws_no_full_frame(dr, initial):
+    app = Termcad("part.stl")
+    async with app.run_test(size=(80, 30)) as pilot:
+        await settle(app, pilot)
+        n = len(dr.details)
+        await pilot.press("right")                       # key down
+        await pilot.pause(initial)                       # the OS waits before repeating
+        for _ in range(20):                              # then repeats every 33 ms
+            await pilot.press("right")
+            await pilot.pause(0.033)
+        held = dr.details[n:]
+        assert held and set(held) == {"fast"}, held
+        assert await quiet(pilot, dr) == ["full"]         # released: exactly one full frame
+        assert await quiet(pilot, dr, 1.0) == []

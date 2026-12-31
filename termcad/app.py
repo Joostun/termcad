@@ -106,7 +106,10 @@ COL_W = 30  # width of the left column in the two-column panel
 DRAG_YAW = 1.5
 DRAG_PITCH = 3.0
 LOAD_JOIN = 0.1   # seconds run() waits, on the way out, for a cancelled load to finish
-SETTLE = 0.2      # seconds after the last move input: the one full-detail frame
+# Seconds after the last move input before the one full-detail frame. Longer than the OS key-repeat
+# delay (macOS ~375 ms, Windows 500 ms by default), so holding an arrow draws no full frame before the
+# first repeat.
+SETTLE = 0.6
 ARROW_STEP = 5    # degrees per arrow tap
 BIG_STEP = 45     # shift+arrow
 FINE_STEP = 1     # ctrl+arrow (macOS Terminal/iTerm2 option+←/→ arrive as ctrl+←/→ too) or alt+arrow
