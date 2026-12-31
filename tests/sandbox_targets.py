@@ -4,7 +4,7 @@ import time
 
 import numpy as np
 
-from partty.types import LoadError, Model, Node
+from termcad.types import LoadError, Model, Node
 
 
 def hog(path):

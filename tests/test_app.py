@@ -9,9 +9,9 @@ import numpy as np
 import pytest
 from textual import events
 
-import partty.app as app_mod
-from partty.app import CommandList, Panel, Partty, Prompt, View, frame_to_strips, help_text, norm_yaw, parse_path
-from partty.types import Frame, LoadError, Model
+import termcad.app as app_mod
+from termcad.app import CommandList, Panel, Termcad, Prompt, View, frame_to_strips, help_text, norm_yaw, parse_path
+from termcad.types import Frame, LoadError, Model
 
 
 class FakeRender:
@@ -81,7 +81,7 @@ def status(app):
 
 
 async def test_idle_draws_nothing(fr):
-    app = Partty("part.stl")
+    app = Termcad("part.stl")
     async with app.run_test(size=(80, 30)) as pilot:
         await settle(app, pilot)
         assert fr.draws >= 1
@@ -91,7 +91,7 @@ async def test_idle_draws_nothing(fr):
 
 
 async def test_fifty_arrows_coalesce_and_stop(fr):
-    app = Partty("part.stl")
+    app = Termcad("part.stl")
     async with app.run_test(size=(80, 30)) as pilot:
         await settle(app, pilot)
         n = fr.draws
@@ -108,7 +108,7 @@ async def test_fifty_arrows_coalesce_and_stop(fr):
 
 
 async def test_keys(fr):
-    app = Partty("part.stl")
+    app = Termcad("part.stl")
     async with app.run_test(size=(80, 30)) as pilot:
         await settle(app, pilot)
         c = app.camera
@@ -150,7 +150,7 @@ async def test_keys(fr):
 
 
 async def test_bad_open_keeps_model(fr):
-    app = Partty("part.stl")
+    app = Termcad("part.stl")
     async with app.run_test(size=(80, 30)) as pilot:
         await settle(app, pilot)
         old = app.model
@@ -162,7 +162,7 @@ async def test_bad_open_keeps_model(fr):
 
 
 async def test_stale_result_discarded(fr):
-    app = Partty()
+    app = Termcad()
     async with app.run_test(size=(80, 30)) as pilot:
         app.open_path(Path("slow.stl"))
         await pilot.pause()
@@ -174,7 +174,7 @@ async def test_stale_result_discarded(fr):
 
 
 async def test_flat_preview_arrow_shows_note(fr):
-    app = Partty("flat.sldprt")
+    app = Termcad("flat.sldprt")
     async with app.run_test(size=(80, 30)) as pilot:
         await settle(app, pilot)
         app.message = ""
@@ -187,7 +187,7 @@ async def test_flat_preview_arrow_shows_note(fr):
 async def test_browse_and_paste(fr, tmp_path):
     for name in ("b.stl", "a.STL", "c.3mf", "notes.txt"):
         (tmp_path / name).write_text("x")
-    app = Partty(tmp_path)
+    app = Termcad(tmp_path)
     async with app.run_test(size=(80, 30)) as pilot:
         await settle(app, pilot)
         assert app.model.path.name == "a.STL"
@@ -245,7 +245,7 @@ def tiny_stl(path):
 
 
 def test_cli_print(tmp_path, capsys):
-    from partty.cli import main
+    from termcad.cli import main
 
     f = tmp_path / "t.stl"
     tiny_stl(f)
@@ -259,13 +259,13 @@ def test_cli_print(tmp_path, capsys):
     bad.write_bytes(b"garbage")
     assert main([str(bad), "--print", "--size", "40x20"]) == 1
     err = capsys.readouterr().err
-    assert "partty:" in err and "Traceback" not in err
+    assert "termcad:" in err and "Traceback" not in err
 
 
 def test_cli_passes_style_and_view_to_app(monkeypatch):
-    from partty import cli
+    from termcad import cli
     seen = {}
-    monkeypatch.setattr(app_mod.Partty, "run", lambda self: seen.update(style=self.style, cam=self.camera))
+    monkeypatch.setattr(app_mod.Termcad, "run", lambda self: seen.update(style=self.style, cam=self.camera))
     assert cli.main(["x.stl", "--style", "blocks", "--view", "top"]) == 0
     assert seen["style"] == "blocks" and (seen["cam"].yaw, seen["cam"].pitch) == (0, 90)
     with pytest.raises(SystemExit):
@@ -273,7 +273,7 @@ def test_cli_passes_style_and_view_to_app(monkeypatch):
 
 
 def test_cli_print_plain_unless_color(tmp_path, capsys):
-    from partty.cli import main
+    from termcad.cli import main
     f = tmp_path / "t.stl"
     tiny_stl(f)
     assert main([str(f), "--print", "--style", "code", "--size", "40x12"]) == 0
@@ -285,7 +285,7 @@ def test_cli_print_plain_unless_color(tmp_path, capsys):
 async def test_colour_hint_and_accent_errors(fr, monkeypatch):
     monkeypatch.setattr(app_mod, "load", lambda p, cancel=None: Model(Path(p), tris=TRI.copy(), colors=np.zeros((1, 3), np.uint8))
                         if not Path(p).name.startswith("bad") else fake_load(p))
-    app = Partty("part.3mf")
+    app = Termcad("part.3mf")
     async with app.run_test(size=(100, 30)) as pilot:
         await settle(app, pilot)
         assert app.color_mode == "file" and status(app).rstrip().endswith("hd   file")
@@ -296,7 +296,7 @@ async def test_colour_hint_and_accent_errors(fr, monkeypatch):
 
 
 async def test_x_toggles_axes_without_extra_redraws(fr):
-    app = Partty("part.stl")
+    app = Termcad("part.stl")
     async with app.run_test(size=(80, 30)) as pilot:
         await settle(app, pilot)
         assert fr.axes is True
@@ -309,7 +309,7 @@ async def test_x_toggles_axes_without_extra_redraws(fr):
 
 
 def test_status_line_hints_and_view(fr):
-    app = Partty()
+    app = Termcad()
     app.status_text  # bound method works without mounting for pure formatting
     t = app.status_text(100).plain
     assert t.startswith("←↑↓→ turn   +/- zoom   m style   c color   ? help") and t.endswith("iso   1.0x   hd   off")
@@ -340,7 +340,7 @@ def test_help_panel_fits_80x24_two_columns_and_one_column_when_narrow():
 
 
 async def test_help_opens_and_closes_without_drawing(fr):
-    app = Partty("part.stl")
+    app = Termcad("part.stl")
     async with app.run_test(size=(80, 24)) as pilot:
         await settle(app, pilot)
         n = fr.draws
@@ -363,7 +363,7 @@ async def test_help_opens_and_closes_without_drawing(fr):
 
 
 async def test_slash_lists_matching_commands(fr):
-    app = Partty("part.stl")
+    app = Termcad("part.stl")
     async with app.run_test(size=(80, 24)) as pilot:
         await settle(app, pilot)
         prompt = app.query_one(Prompt)
@@ -383,7 +383,7 @@ async def test_slash_lists_matching_commands(fr):
 
 
 async def test_keys_in_same_read_as_slash_go_to_prompt(fr):
-    app = Partty("part.stl")
+    app = Termcad("part.stl")
     async with app.run_test(size=(80, 24)) as pilot:
         await settle(app, pilot)
         style, cam = app.style, (app.camera.pan_x, app.camera.pan_y)
@@ -400,7 +400,7 @@ async def test_keys_in_same_read_as_slash_go_to_prompt(fr):
 
 
 async def test_lone_slash_and_slash_then_drop(fr, tmp_path):
-    app = Partty("part.stl")
+    app = Termcad("part.stl")
     async with app.run_test(size=(80, 24)) as pilot:
         await settle(app, pilot)
         app.run_command("/")
@@ -423,7 +423,7 @@ async def test_browse_uses_part_on_screen_after_failed_open(fr, tmp_path):
     other.mkdir()
     (other / "bad.stl").write_bytes(b"")
     (other / "zzz.stl").write_bytes(b"")
-    app = Partty(tmp_path / "a.stl")
+    app = Termcad(tmp_path / "a.stl")
     async with app.run_test(size=(80, 24)) as pilot:
         await settle(app, pilot)
         app.zoom_by(2)
@@ -440,11 +440,11 @@ async def test_browse_uses_part_on_screen_after_failed_open(fr, tmp_path):
 async def test_ambiguous_path_completion_lists_candidates(fr, tmp_path):
     for n in ("OrcaA.3mf", "OrcaB.3mf", "Other.stl"):
         (tmp_path / n).write_bytes(b"")
-    from partty.app import PathSuggester
+    from termcad.app import PathSuggester
     s = PathSuggester()
     assert await s.get_suggestion(f"/open {tmp_path}/Or") == f"/open {tmp_path}/Orca"   # common prefix only
     assert await s.get_suggestion(f"/open {tmp_path}/Orca") is None
-    app = Partty("part.stl")
+    app = Termcad("part.stl")
     async with app.run_test(size=(80, 24)) as pilot:
         await settle(app, pilot)
         prompt = app.query_one(Prompt)
@@ -455,7 +455,7 @@ async def test_ambiguous_path_completion_lists_candidates(fr, tmp_path):
 
 
 async def test_fit_on_load_reset_preset_style_resize_but_never_on_turns(fr):
-    app = Partty("part.stl")
+    app = Termcad("part.stl")
     async with app.run_test(size=(80, 30)) as pilot:
         await settle(app, pilot)
         assert len(fr.fits) == 1 and fr.fits[0][4] == "hd"           # load
@@ -490,7 +490,7 @@ async def test_fit_on_load_reset_preset_style_resize_but_never_on_turns(fr):
 
 
 async def test_flat_preview_fit_stays_one(fr):
-    app = Partty("flat.sldprt")
+    app = Termcad("flat.sldprt")
     async with app.run_test(size=(80, 30)) as pilot:
         await settle(app, pilot)
         assert fr.fits == [] and app.camera.zoom == 1.0
@@ -499,7 +499,7 @@ async def test_flat_preview_fit_stays_one(fr):
 
 
 async def test_drag_is_pure_function_of_distance_and_returns_exactly(fr):
-    app = Partty("part.stl")
+    app = Termcad("part.stl")
     async with app.run_test(size=(80, 30)) as pilot:
         await settle(app, pilot)
         view, c = app.query_one(View), app.camera
@@ -526,7 +526,7 @@ async def test_drag_is_pure_function_of_distance_and_returns_exactly(fr):
 
 
 async def test_one_input_one_frame_including_refits(fr):
-    app = Partty("part.stl")
+    app = Termcad("part.stl")
     async with app.run_test(size=(80, 30)) as pilot:
         await settle(app, pilot)
         view = app.query_one(View)
@@ -563,7 +563,7 @@ async def test_esc_cancels_a_running_load_and_keeps_the_part(fr, monkeypatch):
         raise LoadError("Load cancelled.")
 
     monkeypatch.setattr(app_mod, "load", slow_load)
-    app = Partty("part.stl")
+    app = Termcad("part.stl")
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
         before = app.scene
@@ -581,16 +581,16 @@ async def test_esc_cancels_a_running_load_and_keeps_the_part(fr, monkeypatch):
 async def test_load_warnings_show_in_status(fr, monkeypatch):
     monkeypatch.setattr(app_mod, "load", lambda p, cancel=None: Model(
         Path(p), tris=TRI.copy(), warnings=["3 small parts drawn as boxes (over 150k triangle budget)"]))
-    app = Partty("part.stl")
+    app = Termcad("part.stl")
     async with app.run_test(size=(120, 30)) as pilot:
         await pilot.pause()
         assert "3 small parts drawn as boxes" in status(app)
 
 
 # ---- tree panel ----------------------------------------------------------
-from partty.app import TreePanel, TreeView  # noqa: E402
-from partty.tree import Details  # noqa: E402
-from partty.types import Node  # noqa: E402
+from termcad.app import TreePanel, TreeView  # noqa: E402
+from termcad.tree import Details  # noqa: E402
+from termcad.types import Node  # noqa: E402
 
 TRIS3 = np.concatenate([TRI, TRI + 100, TRI + 200])
 
@@ -622,7 +622,7 @@ def tv(app):
 
 
 async def test_tree_panel_visibility_rules(tree_fr):
-    app = Partty("tree.sldasm")
+    app = Termcad("tree.sldasm")
     async with app.run_test(size=(120, 30)) as pilot:
         await settle(app, pilot)
         assert panel(app).display and panel(app).outer_size.width == 30           # wide terminal + a tree: open
@@ -649,18 +649,18 @@ async def test_tree_panel_visibility_rules(tree_fr):
 
 
 async def test_tree_hidden_by_default_when_narrow_and_no_tree(tree_fr):
-    app = Partty("tree.sldasm")
+    app = Termcad("tree.sldasm")
     async with app.run_test(size=(99, 30)) as pilot:
         await settle(app, pilot)
         assert not panel(app).display
-    app = Partty("part.stl")
+    app = Termcad("part.stl")
     async with app.run_test(size=(120, 30)) as pilot:
         await settle(app, pilot)
         assert not panel(app).display
 
 
 async def test_tab_moves_focus_and_arrows_in_tree_never_turn(tree_fr):
-    app = Partty("tree.sldasm")
+    app = Termcad("tree.sldasm")
     async with app.run_test(size=(120, 30)) as pilot:
         await settle(app, pilot)
         assert isinstance(app.screen.focused, View)
@@ -695,7 +695,7 @@ async def test_tab_moves_focus_and_arrows_in_tree_never_turn(tree_fr):
 
 
 async def test_highlight_components_only_and_details_for_features(tree_fr):
-    app = Partty("tree.sldasm")
+    app = Termcad("tree.sldasm")
     async with app.run_test(size=(120, 30)) as pilot:
         await settle(app, pilot)
         assert tree_fr.highlight is None                                    # nothing picked yet
@@ -727,7 +727,7 @@ async def test_highlight_components_only_and_details_for_features(tree_fr):
 
 
 async def test_feature_moves_draw_nothing(tree_fr):
-    app = Partty("tree.sldasm")
+    app = Termcad("tree.sldasm")
     async with app.run_test(size=(120, 30)) as pilot:
         await settle(app, pilot)
         await pilot.press("tab", "end")
@@ -739,7 +739,7 @@ async def test_feature_moves_draw_nothing(tree_fr):
 
 
 async def test_h_hides_and_shows_a_component(tree_fr):
-    app = Partty("tree.sldasm")
+    app = Termcad("tree.sldasm")
     async with app.run_test(size=(120, 30)) as pilot:
         await settle(app, pilot)
         await pilot.press("tab", "down", "h")
@@ -758,7 +758,7 @@ async def test_h_hides_and_shows_a_component(tree_fr):
 
 
 async def test_enter_zooms_to_component_and_pivots_there(tree_fr):
-    app = Partty("tree.sldasm")
+    app = Termcad("tree.sldasm")
     async with app.run_test(size=(120, 30)) as pilot:
         await settle(app, pilot)
         await pilot.press("tab", "down", "enter")
@@ -778,7 +778,7 @@ async def test_enter_zooms_to_component_and_pivots_there(tree_fr):
 
 
 async def test_tree_rows_icons_grouping_and_dim_suppressed(tree_fr):
-    app = Partty("tree.sldasm")
+    app = Termcad("tree.sldasm")
     async with app.run_test(size=(120, 30)) as pilot:
         await settle(app, pilot)
         text = lambda y: "".join(s.text for s in tv(app).render_line(y))
@@ -805,7 +805,7 @@ async def test_confirm_needed_asks_then_converts(fr, monkeypatch):
         return Model(Path(path), tris=TRI.copy())
 
     monkeypatch.setattr(app_mod, "load", load_)
-    app = Partty("Arm.SLDASM")
+    app = Termcad("Arm.SLDASM")
     async with app.run_test(size=(120, 30)) as pilot:
         await settle(app, pilot)
         assert "Arm.SLDASM has 340 components. Convert it through SolidWorks? y/n" in status(app)
@@ -821,7 +821,7 @@ async def test_confirm_needed_asks_then_converts(fr, monkeypatch):
 
 
 async def test_one_frame_per_tree_key(tree_fr):
-    app = Partty("tree.sldasm")
+    app = Termcad("tree.sldasm")
     async with app.run_test(size=(120, 30)) as pilot:
         await settle(app, pilot)
         await pilot.press("tab")

@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from partty.loaders import swfile, swtess
+from termcad.loaders import swfile, swtess
 
 
 def f3(points):

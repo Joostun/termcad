@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from partty.loaders import solidworks as sw
-from partty.types import LoadError
+from termcad.loaders import solidworks as sw
+from termcad.types import LoadError
 
 SAMPLES = Path(__file__).resolve().parent.parent / "samples"
 
@@ -317,7 +317,7 @@ def test_cache_key_changes_with_file(tmp_path):
 def test_cache_dir_xdg(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
-    assert sw.cache_dir() == tmp_path / "partty"
+    assert sw.cache_dir() == tmp_path / "termcad"
 
 
 def test_merge_stls(tmp_path):
@@ -559,7 +559,7 @@ def test_com_part_feature_tree(fake_com):
     assert [(c.name, c.kind, c.details["icon"]) for c in m.tree[2].children] == [("Sketch1", "sketch", "sketch")]
     assert [c.name for c in m.tree[6].children] == ["Sketch4", "Sketch5"]
     assert m.tree[3].details["suppressed"] == "yes"
-    assert m.tris.shape == (2, 3, 3) and np.isclose(m.tris[1, :, 1], -1).all()   # SolidWorks +Z -> partty -Y
+    assert m.tris.shape == (2, 3, 3) and np.isclose(m.tris[1, :, 1], -1).all()   # SolidWorks +Z -> termcad -Y
     assert "SolidWorks" in m.note and not m.warnings
 
 
@@ -684,7 +684,7 @@ def test_com_big_assembly_asks_first(fake_com, tmp_path):
     assert app.names() == ["OpenDoc6", "CloseDoc", "ExitApp"]       # nothing exported, closed, exited
     m = sw.load(src, convert_big=True)
     assert m.tree[0].count == sw.BIG_ASSEMBLY
-    from partty.loaders import load as dispatch
+    from termcad.loaders import load as dispatch
     assert len(dispatch(src, convert_big=True).tris) == len(m.tris)   # the dispatcher passes it through (cached)
 
 
@@ -712,10 +712,10 @@ def test_com_component_failure_falls_back_to_file(fake_com, tmp_path):
 
 
 def test_com_export_round_trip(fake_com, tmp_path):
-    from partty.loaders import partty_file as pf
+    from termcad.loaders import termcad_file as pf
     src = fake_assembly(fake_com.app, tmp_path)
     m = sw.load(src)
-    out = tmp_path / "top.partty"
+    out = tmp_path / "top.termcad"
     sw.export_target(src, str(out))
     back = pf.load(out)
     assert np.allclose(back.tris, m.tris, atol=1e-4)
@@ -735,7 +735,7 @@ def test_huge_preview_canvas_is_shrunk(tmp_path):
 
 
 def test_load_turns_solidworks_y_up_into_z_up(tmp_path):
-    """SolidWorks' up (+Y) becomes partty's up (+Z); its toward-viewer (+Z) becomes partty's -Y."""
+    """SolidWorks' up (+Y) becomes termcad's up (+Z); its toward-viewer (+Z) becomes termcad's -Y."""
     p = sample("transform-translation.SLDASM")
     raw, turned = sw._load(p).tris, sw.load(p).tris
     assert np.allclose(turned[..., 0], raw[..., 0])

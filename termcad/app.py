@@ -7,7 +7,7 @@ Scale: camera.zoom = fit * user_zoom. `fit` makes the part fill the view and is 
 only on load, reset, preset views, style change and resize, never while turning or changing the colour
 mode, so a turn never changes the scale. The status line shows user_zoom (1.0x = fitted).
 
-Tree panel (partty.tree): shown on the left when the file has a SolidWorks tree and the terminal is at
+Tree panel (termcad.tree): shown on the left when the file has a SolidWorks tree and the terminal is at
 least 100 columns wide; t toggles it, and that choice then holds across resizes. Tab moves focus
 between the tree and the part. In the tree the arrows move the selection (they never turn the part),
 Enter zooms to the selected component, h hides or shows it; the other view keys work as usual. The
@@ -38,13 +38,13 @@ from textual.widgets import Input, Static
 
 import threading
 
-from partty.loaders import EXTENSIONS
-from partty.sandbox import load  # parses in a watched child process (memory and time limits)
-from partty.types import Camera, LoadError
+from termcad.loaders import EXTENSIONS
+from termcad.sandbox import load  # parses in a watched child process (memory and time limits)
+from termcad.types import Camera, LoadError
 
-from partty import render
-from partty.render import COLOR_MODES, DEFAULT_SOLID, hex_of, parse_hex
-from partty.tree import Details, TreePanel, TreeView, details_text
+from termcad import render
+from termcad.render import COLOR_MODES, DEFAULT_SOLID, hex_of, parse_hex
+from termcad.tree import Details, TreePanel, TreeView, details_text
 
 TREE_MIN_WIDTH = 100   # the tree panel opens by itself only in terminals at least this wide
 
@@ -58,7 +58,7 @@ COMMANDS = {
     "/open": "open a file or folder", "/view": "front back left right top bottom iso",
     "/style": "hd ascii code blocks", "/color": "off file direction solid #rrggbb",
     "/info": "details of the open file",
-    "/help": "keys and commands", "/quit": "leave partty",
+    "/help": "keys and commands", "/quit": "leave termcad",
 }
 KEY = Style(bold=True, color="bright_white")   # keys: bright bold white
 DESC = Style(color="grey70")                    # descriptions: softer, still easy to read
@@ -154,7 +154,7 @@ def help_text(width: int) -> Text:
 def is_confirm(e: Exception) -> bool:
     """The SolidWorks loader's "ask before converting this big assembly" (ConfirmNeeded, with .count)."""
     try:
-        from partty.loaders import solidworks
+        from termcad.loaders import solidworks
         cls = getattr(solidworks, "ConfirmNeeded", None)
     except Exception:  # the loader may not be importable here; fall back to the class name
         cls = None
@@ -374,7 +374,7 @@ class View(Widget, can_focus=True):
         w = self.size.width
         if self.strips is None:
             hint = ["Nothing open.", "", "Type /open <path>, paste a path, or drop a file here.",
-                    "partty opens " + " ".join(EXTENSIONS)]
+                    "termcad opens " + " ".join(EXTENSIONS)]
             top = (self.size.height - len(hint)) // 2
             i = y - top
             text = hint[i] if 0 <= i < len(hint) else ""
@@ -435,7 +435,7 @@ class View(Widget, can_focus=True):
         self.app.zoom_by(1 / 1.25)
 
 
-class Partty(App):
+class Termcad(App):
     CSS = """
     #header { border: round $foreground 50%; border-title-color: #d97757; height: 3; padding: 0 1; }
     Screen { layers: base overlay; }
@@ -484,7 +484,7 @@ class Partty(App):
 
     def compose(self) -> ComposeResult:
         header = Static("no file", id="header")
-        header.border_title = "partty"
+        header.border_title = "termcad"
         yield header
         with Horizontal(id="main"):
             yield TreePanel()

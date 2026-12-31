@@ -6,14 +6,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from partty.loaders import stl, threemf
-from partty.types import LoadError
+from termcad.loaders import stl, threemf
+from termcad.types import LoadError
 
 TRI = np.array([[[0, 0, 0], [1, 0, 0], [0, 1, 0]],
                 [[0, 0, 1], [1, 0, 1], [0, 1, 1]]], dtype=np.float64)
 
 
-def write_binary_stl(p: Path, tris, header=b"partty test", count=None, extra=b""):
+def write_binary_stl(p: Path, tris, header=b"termcad test", count=None, extra=b""):
     tris = np.asarray(tris, dtype="<f4")
     body = b"".join(struct.pack("<3f", 0, 0, 1) + t.tobytes() + b"\0\0" for t in tris)
     p.write_bytes(header.ljust(80, b" ") + struct.pack("<I", len(tris) if count is None else count) + body + extra)
@@ -312,7 +312,7 @@ def test_3mf_component_explosion_refused_quickly(tmp_path):
 
 
 def test_3mf_encrypted_and_huge_numbers_give_load_error(tmp_path):
-    from partty.loaders import load
+    from termcad.loaders import load
     body = ('<resources><object id="1" type="model"><mesh><vertices><vertex x="0" y="0" z="0"/></vertices>'
             '<triangles><triangle v1="99999999999999999999" v2="0" v3="0"/></triangles></mesh></object>'
             '</resources><build><item objectid="1"/></build>')

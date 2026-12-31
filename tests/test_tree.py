@@ -4,10 +4,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-import partty.app as app_mod
-from partty.app import Partty
-from partty.tree import Item, TreeView, details_text, group, icon_of
-from partty.types import Model, Node
+import termcad.app as app_mod
+from termcad.app import Termcad
+from termcad.tree import Item, TreeView, details_text, group, icon_of
+from termcad.types import Model, Node
 from tests.test_app import FakeRender, settle
 
 
@@ -77,7 +77,7 @@ async def test_ten_thousand_rows_are_fast_and_not_widgets(monkeypatch):
     tris = np.zeros((ntris, 3, 3))
     monkeypatch.setattr(app_mod, "load", lambda p, cancel=None: Model(Path(p), tris=tris, tree=roots))
     if True:
-        app = Partty("big.sldasm")
+        app = Termcad("big.sldasm")
         async with app.run_test(size=(120, 40)) as pilot:
             await settle(app, pilot)
             view = app.query_one(TreeView)

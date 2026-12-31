@@ -1,9 +1,9 @@
 import numpy as np
 import pytest
 
-from partty import render
-from partty.render import STYLES, Scene, draw
-from partty.types import Camera
+from termcad import render
+from termcad.render import STYLES, Scene, draw
+from termcad.types import Camera
 
 RAMP = ".,-~:;=!*#$@"
 
@@ -233,7 +233,7 @@ def test_code_style_characters_anchored_to_the_screen():
     src = render._source()[0]
     k = np.arange(80 * 40).reshape(40, 80) % len(src)      # cell (r, c) always shows source char r*cols+c
     assert (f.chars[filled] == src[k][filled]).all()
-    assert "import" in "".join(src[:3000])                  # partty's own source, in order, no whitespace
+    assert "import" in "".join(src[:3000])                  # termcad's own source, in order, no whitespace
     turned = draw(Scene(torus()), Camera(yaw=3, pitch=87), 80, 40, "code")
     both = filled & (turned.chars != " ")
     assert (turned.chars[both] == f.chars[both]).all()     # a turn never shifts characters
@@ -252,7 +252,7 @@ def test_blocks_half_blocks():
 def test_decimation_keeps_shading_smooth():
     t = torus(800, 400)                                   # 640k triangles, decimated to about MAX_TRIS
     full_scene = Scene(t[:0])
-    import partty.render as r
+    import termcad.render as r
     keep, r.MAX_TRIS = r.MAX_TRIS, 10**9
     try:
         full = Scene(t)

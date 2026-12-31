@@ -1,9 +1,9 @@
 import numpy as np
 import pytest
 
-from partty.axes import AXIS_H, AXIS_W, _layout, _rotation
-from partty.render import STYLES, Scene, draw
-from partty.types import Camera
+from termcad.axes import AXIS_H, AXIS_W, _layout, _rotation
+from termcad.render import STYLES, Scene, draw
+from termcad.types import Camera
 
 from .test_render import box
 
@@ -125,7 +125,7 @@ def test_axis_marker_short_axis_still_drawn():
 
 @pytest.mark.parametrize("style", tuple(dict.fromkeys(STYLES + ("hd", "unknown"))))
 def test_axis_marker_every_style(style):
-    from partty.axes import draw_axes
+    from termcad.axes import draw_axes
     cam = Camera()
     if style in STYLES:
         pos, g = marker(cam, style)

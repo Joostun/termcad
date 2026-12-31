@@ -1,5 +1,5 @@
-"""Command line: `partty [file or folder]` opens the viewer; `--print` draws one frame to stdout;
-`partty export FILE.sldasm [-o OUT.partty] [--force] [--yes]` writes a .partty (a file named "export" opens
+"""Command line: `termcad [file or folder]` opens the viewer; `--print` draws one frame to stdout;
+`termcad export FILE.sldasm [-o OUT.termcad] [--force] [--yes]` writes a .termcad (a file named "export" opens
 as ./export)."""
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from partty.types import Camera, LoadError
+from termcad.types import Camera, LoadError
 
 
 def ansi(frame, plain: bool) -> str:
@@ -37,32 +37,32 @@ def ansi(frame, plain: bool) -> str:
 
 
 def export_main(argv: list[str]) -> int:
-    p = argparse.ArgumentParser(prog="partty export",
-                                description="Save a SolidWorks part or assembly as a .partty file (meshes, "
+    p = argparse.ArgumentParser(prog="termcad export",
+                                description="Save a SolidWorks part or assembly as a .termcad file (meshes, "
                                             "placements and tree in one zip) that opens on any computer.")
     p.add_argument("path", help=".sldprt or .sldasm file")
-    p.add_argument("-o", "--output", help="output file (default: next to the source, with .partty)")
+    p.add_argument("-o", "--output", help="output file (default: next to the source, with .termcad)")
     p.add_argument("--force", action="store_true", help="overwrite the output if it exists")
     p.add_argument("--yes", action="store_true", help="convert big assemblies without asking")
     a = p.parse_args(argv)
     src = Path(a.path).expanduser()
     if src.suffix.lower() not in (".sldprt", ".sldasm"):
-        print(f"partty: {src.name}: export reads .sldprt or .sldasm files.", file=sys.stderr)
+        print(f"termcad: {src.name}: export reads .sldprt or .sldasm files.", file=sys.stderr)
         return 1
     if not src.is_file():
-        print(f"partty: {src}: no such file.", file=sys.stderr)
+        print(f"termcad: {src}: no such file.", file=sys.stderr)
         return 1
-    out = Path(a.output).expanduser() if a.output else src.with_suffix(".partty")
-    if out.suffix.lower() != ".partty":
-        out = out.with_name(out.name + ".partty")
+    out = Path(a.output).expanduser() if a.output else src.with_suffix(".termcad")
+    if out.suffix.lower() != ".termcad":
+        out = out.with_name(out.name + ".termcad")
     if out.resolve() == src.resolve():
-        print(f"partty: refusing to overwrite the source file {src.name}.", file=sys.stderr)
+        print(f"termcad: refusing to overwrite the source file {src.name}.", file=sys.stderr)
         return 1
     if out.exists() and not a.force:
-        print(f"partty: {out} already exists (use --force to overwrite).", file=sys.stderr)
+        print(f"termcad: {out} already exists (use --force to overwrite).", file=sys.stderr)
         return 1
     if out.is_dir():
-        print(f"partty: {out} is a folder.", file=sys.stderr)
+        print(f"termcad: {out} is a folder.", file=sys.stderr)
         return 1
     return _export(src, out, a.yes)
 
@@ -72,14 +72,14 @@ def _export(src: Path, out: Path, yes: bool) -> int:
     import tempfile
     import time
 
-    from partty import sandbox
-    from partty.loaders.solidworks import ConfirmNeeded
+    from termcad import sandbox
+    from termcad.loaders.solidworks import ConfirmNeeded
 
     timeout = sandbox.SW_TIMEOUT if sys.platform == "win32" else 120.0
     try:
         fd, tmp = tempfile.mkstemp(dir=out.parent, prefix=f".{out.name}.", suffix=".tmp")
     except OSError as e:
-        print(f"partty: cannot write to {out.parent} ({e.strerror or e}).", file=sys.stderr)
+        print(f"termcad: cannot write to {out.parent} ({e.strerror or e}).", file=sys.stderr)
         return 1
     os.close(fd)
     start = time.monotonic()
@@ -87,19 +87,19 @@ def _export(src: Path, out: Path, yes: bool) -> int:
         convert_big = yes
         while True:
             try:
-                m = sandbox.load_isolated(src, timeout=timeout, _target="partty.loaders.solidworks:export_target",
+                m = sandbox.load_isolated(src, timeout=timeout, _target="termcad.loaders.solidworks:export_target",
                                           opts={"out": tmp, "convert_big": convert_big})
                 break
             except ConfirmNeeded as e:
                 if convert_big or not sys.stdin.isatty():
-                    print(f"partty: {e} Run again with --yes to convert it.", file=sys.stderr)
+                    print(f"termcad: {e} Run again with --yes to convert it.", file=sys.stderr)
                     return 1
                 if input(f"{e} [y/N] ").strip().lower() not in ("y", "yes"):
                     return 1
                 convert_big = True
         os.replace(tmp, out)
     except LoadError as e:
-        print(f"partty: {e}", file=sys.stderr)
+        print(f"termcad: {e}", file=sys.stderr)
         return 1
     finally:
         if os.path.exists(tmp):
@@ -127,10 +127,10 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "export":
         return export_main(argv[1:])
-    from partty.app import VIEWS, supported_files
+    from termcad.app import VIEWS, supported_files
 
-    p = argparse.ArgumentParser(prog="partty", description="View CAD parts in the terminal: braille HD, ASCII art or colour blocks.")
-    p.add_argument("path", nargs="?", help="file (.stl .3mf .sldprt .sldasm .partty) or folder; `partty export FILE` writes a .partty")
+    p = argparse.ArgumentParser(prog="termcad", description="View CAD parts in the terminal: braille HD, ASCII art or colour blocks.")
+    p.add_argument("path", nargs="?", help="file (.stl .3mf .sldprt .sldasm .termcad) or folder; `termcad export FILE` writes a .termcad")
     p.add_argument("--print", action="store_true", help="draw one frame to stdout and exit")
     p.add_argument("--style", help="hd (default: braille, fine detail), ascii, code or blocks")
     p.add_argument("--colors", metavar="MODE",
@@ -142,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-axes", action="store_true", help="with --print: leave out the X/Y/Z marker")
     a = p.parse_args(argv)
 
-    from partty import render
+    from termcad import render
     a.style = a.style or render.STYLES[0]
     if a.style not in render.STYLES:
         p.error(f"--style must be one of {', '.join(render.STYLES)}")
@@ -154,14 +154,14 @@ def main(argv: list[str] | None = None) -> int:
         elif a.colors not in render.COLOR_MODES:
             p.error(f"--colors must be one of {', '.join(render.COLOR_MODES)} or a #rrggbb colour")
     if not a.print:
-        from partty.app import Partty
-        Partty(a.path, a.style, a.view, color=render.hex_of(solid) if a.colors == "solid" else a.colors).run()
+        from termcad.app import Termcad
+        Termcad(a.path, a.style, a.view, color=render.hex_of(solid) if a.colors == "solid" else a.colors).run()
         return 0
 
     if not a.path:
         p.error("--print needs a file")
     try:
-        from partty.loaders import load
+        from termcad.loaders import load
 
         if a.size:
             try:
@@ -189,14 +189,14 @@ def main(argv: list[str] | None = None) -> int:
             cam.zoom = render.fit_zoom(source, cam, cols, rows, a.style)  # the part fills the frame
         mode = a.colors or ("file" if model.colors is not None else "off")
         if mode == "file" and model.colors is None:
-            print("partty: This file has no colors", file=sys.stderr)
+            print("termcad: This file has no colors", file=sys.stderr)
             mode = "off"
         frame = render.draw(source, cam, cols, rows, a.style, axes=not a.no_axes, mode=mode, solid=solid)
     except LoadError as e:
-        print(f"partty: {e}", file=sys.stderr)
+        print(f"termcad: {e}", file=sys.stderr)
         return 1
     except Exception as e:  # never a traceback for a bad file
-        print(f"partty: {a.path}: {type(e).__name__}: {e}", file=sys.stderr)
+        print(f"termcad: {a.path}: {type(e).__name__}: {e}", file=sys.stderr)
         return 1
     if model.note:
         print(model.note, file=sys.stderr)

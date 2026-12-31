@@ -1,4 +1,4 @@
-# partty
+# termcad
 
 View CAD parts in your terminal, in high-definition braille or as ASCII art. Opens STL (binary and ASCII), 3MF (including Bambu Studio / OrcaSlicer multi-part files) and SolidWorks `.sldprt` / `.sldasm`. You turn the part with the arrow keys or the mouse; it never moves on its own.
 
@@ -7,14 +7,15 @@ View CAD parts in your terminal, in high-definition braille or as ASCII art. Ope
 Python 3.11 or newer.
 
 ```sh
+git clone https://github.com/Joostun/termcad.git && cd termcad
 pip install .
-partty                     # empty viewer; type /open <path>
-partty bracket.stl         # open a file
-partty ~/parts/            # open the first part in a folder; [ and ] browse
-partty bracket.stl --print --view iso --size 100x40                 # print one frame (hd) and exit
-partty bracket.stl --print --style ascii                             # same, plain ASCII
-partty part.3mf --print --style ascii --color                       # same, with truecolor escapes
-partty 3DBenchy.stl --print --colors direction --color               # tinted by which way surfaces face
+termcad                     # empty viewer; type /open <path>
+termcad bracket.stl         # open a file
+termcad ~/parts/            # open the first part in a folder; [ and ] browse
+termcad bracket.stl --print --view iso --size 100x40                 # print one frame (hd) and exit
+termcad bracket.stl --print --style ascii                             # same, plain ASCII
+termcad part.3mf --print --style ascii --color                       # same, with truecolor escapes
+termcad 3DBenchy.stl --print --colors direction --color               # tinted by which way surfaces face
 ```
 
 Works in Windows Terminal, macOS Terminal/iTerm2 and Linux terminals. Truecolor is needed for colour modes and the `code` and `blocks` styles to look right.
@@ -27,7 +28,7 @@ Works in Windows Terminal, macOS Terminal/iTerm2 and Linux terminals. Truecolor 
 
 ## Scale
 
-The part fills the view: partty fits it when a file opens, on `r`, on a preset view (`1`–`7`, `/view`), when the style changes and when the terminal is resized. Turning never refits, so a turn never changes the scale and the part doesn't pump in and out while you move it; turned to an angle where it is wider, it may run past the edge until the next fit. The status line shows zoom relative to the fit: `1.0x` is fitted, `+` / `-` and the wheel multiply it, and a refit keeps your zoom. Flat SolidWorks previews are not refitted.
+The part fills the view: termcad fits it when a file opens, on `r`, on a preset view (`1`–`7`, `/view`), when the style changes and when the terminal is resized. Turning never refits, so a turn never changes the scale and the part doesn't pump in and out while you move it; turned to an angle where it is wider, it may run past the edge until the next fit. The status line shows zoom relative to the fit: `1.0x` is fitted, `+` / `-` and the wheel multiply it, and a refit keeps your zoom. Flat SolidWorks previews are not refitted.
 
 ## Colour
 
@@ -36,7 +37,7 @@ Colour is separate from the style and works with every style: the characters sti
 | Mode | |
 |---|---|
 | `off` | White, as without colour (`blocks` shades in grey, `code` keeps its syntax colours) |
-| `file` | The file's own colours. The default when the file has them. If it has none, partty says "This file has no colors" and keeps the current mode |
+| `file` | The file's own colours. The default when the file has them. If it has none, termcad says "This file has no colors" and keeps the current mode |
 | `direction` | Tint by which way each surface faces: X red, Y green, Z blue, matching the axis marker, blended smoothly on curves. The colours belong to the part, so they don't change as it turns |
 | `solid` | One colour: `/color #ff8800` (or `#f80`) sets it and switches to it |
 
@@ -51,7 +52,7 @@ Where file colours come from, highest priority first:
 
 A multi-body 3MF with no colours at all gets one distinct colour per body. STL has no colours: the two spare bytes per triangle that some programs use for colour have no reliable standard and are ignored.
 
-partty respects [`NO_COLOR`](https://no-color.org): the interactive viewer goes monochrome and stays in `off`. `--print` writes plain text unless you pass `--color`; an explicit `--color` wins over `NO_COLOR`.
+termcad respects [`NO_COLOR`](https://no-color.org): the interactive viewer goes monochrome and stays in `off`. `--print` writes plain text unless you pass `--color`; an explicit `--color` wins over `NO_COLOR`.
 
 ## Keys
 
@@ -82,7 +83,7 @@ partty respects [`NO_COLOR`](https://no-color.org): the interactive viewer goes 
 
 ## Tree panel
 
-SolidWorks files come with their tree: the components of an assembly, or the features of a part. It opens on the left (about 30 columns) when the terminal is at least 100 columns wide, and stays closed in narrower ones; `t` opens or closes it, and partty then keeps your choice when the terminal is resized. Files without a tree have no panel.
+SolidWorks files come with their tree: the components of an assembly, or the features of a part. It opens on the left (about 30 columns) when the terminal is at least 100 columns wide, and stays closed in narrower ones; `t` opens or closes it, and termcad then keeps your choice when the terminal is resized. Files without a tree have no panel.
 
 `Tab` moves focus between the tree and the part. In the tree:
 
@@ -98,22 +99,22 @@ The arrows never turn the part while the tree has focus. The other view keys (`1
 
 Icons: `+` extrude, `-` cut, `(` fillet, `/` chamfer, `o` hole, `#` pattern or mirror, `.` sketch, `□` component, `▤` folder. Repeats are grouped (`M6 bolt x24`). Suppressed items are dim; hidden ones are dim and say `hidden`; `~` marks a component drawn as an approximate box.
 
-The selected component is drawn in the accent colour, in every style and colour mode, once you have used the tree. A feature has no geometry of its own in partty, so selecting one only shows its details (type, dimensions, state) under the tree; nothing is highlighted. `Enter` fits the view to the component and makes its centre the pivot: turning, zooming and resizing keep it in the middle until you press `r`, pan with `w` `a` `s` `d`, or open another file. Only the rows on screen are drawn, so trees with tens of thousands of items scroll smoothly.
+The selected component is drawn in the accent colour, in every style and colour mode, once you have used the tree. A feature has no geometry of its own in termcad, so selecting one only shows its details (type, dimensions, state) under the tree; nothing is highlighted. `Enter` fits the view to the component and makes its centre the pivot: turning, zooming and resizing keep it in the middle until you press `r`, pan with `w` `a` `s` `d`, or open another file. Only the rows on screen are drawn, so trees with tens of thousands of items scroll smoothly.
 
 ## SolidWorks
 
-partty never modifies or saves a SolidWorks file. Files are parsed in a separate process that is stopped if it uses more than 25% of memory (at most 4 GB) or runs longer than 60 s; Esc cancels a load.
+termcad never modifies or saves a SolidWorks file. Files are parsed in a separate process that is stopped if it uses more than 25% of memory (at most 4 GB) or runs longer than 60 s; Esc cancels a load.
 
-- **Parts, on any computer:** partty shows the display mesh that SolidWorks saves inside the file (the triangles SolidWorks draws on screen), so the part opens in 3D and turns. This is **experimental**: the format is undocumented and was worked out from real files; it is checked to be a closed mesh and the status line says where the geometry came from. Curves are as coarse as SolidWorks' on-screen view. Files saved without display data fall back to the flat preview thumbnail.
-- **Assemblies, on any computer:** partty reads the component tree and places each component with its transform. A component uses, in order: an `.stl` / `.3mf` with the same name beside the assembly, the display mesh of its `.sldprt` beside the assembly, or a box from its bounding box (marked approximate). At most 150k triangles are drawn in total; each unique part is stored once, and if there are too many parts the smallest are drawn as boxes, which the status line says.
-- **Windows with SolidWorks installed:** partty asks SolidWorks (through COM) to open the file silently and read-only and export STL copies to a cache folder (`%LOCALAPPDATA%\partty\cache`), and reads the real feature tree. Assemblies with more than 200 components ask first (`y` / `n`). A running SolidWorks is reused and documents you already had open are left open. **This route has not been tested on a machine with SolidWorks.**
+- **Parts, on any computer:** termcad shows the display mesh that SolidWorks saves inside the file (the triangles SolidWorks draws on screen), so the part opens in 3D and turns. This is **experimental**: the format is undocumented and was worked out from real files; it is checked to be a closed mesh and the status line says where the geometry came from. Curves are as coarse as SolidWorks' on-screen view. Files saved without display data fall back to the flat preview thumbnail.
+- **Assemblies, on any computer:** termcad reads the component tree and places each component with its transform. A component uses, in order: an `.stl` / `.3mf` with the same name beside the assembly, the display mesh of its `.sldprt` beside the assembly, or a box from its bounding box (marked approximate). At most 150k triangles are drawn in total; each unique part is stored once, and if there are too many parts the smallest are drawn as boxes, which the status line says.
+- **Windows with SolidWorks installed:** termcad asks SolidWorks (through COM) to open the file silently and read-only and export STL copies to a cache folder (`%LOCALAPPDATA%\termcad\cache`), and reads the real feature tree. Assemblies with more than 200 components ask first (`y` / `n`). A running SolidWorks is reused and documents you already had open are left open. **This route has not been tested on a machine with SolidWorks.**
 - **The tree** lists features from the file (`KeyWords`); their order is approximate (by internal id) and suppression is only known through SolidWorks. Parts with no readable list say "Feature list needs SolidWorks".
 
 ### Export
 
-    partty export part.sldasm [-o out.partty] [--force] [--yes]
+    termcad export part.sldasm [-o out.termcad] [--force] [--yes]
 
-writes a `.partty` file (a zip of one STL per unique part plus a JSON file with transforms, tree and warnings) that opens on any computer with partty. With SolidWorks it holds the real meshes; without, what the file itself holds. It never overwrites the source, and overwrites an existing output only with `--force`.
+writes a `.termcad` file (a zip of one STL per unique part plus a JSON file with transforms, tree and warnings) that opens on any computer with termcad. With SolidWorks it holds the real meshes; without, what the file itself holds. It never overwrites the source, and overwrites an existing output only with `--force`.
 
 ## Development
 

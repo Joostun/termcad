@@ -1,13 +1,13 @@
-"""The .partty file: a SolidWorks model's meshes, placements and tree, readable on any computer.
+"""The .termcad file: a SolidWorks model's meshes, placements and tree, readable on any computer.
 
-A zip (written by `partty export`, and used as the cache of SolidWorks conversions) holding
+A zip (written by `termcad export`, and used as the cache of SolidWorks conversions) holding
 
-    partty.json        format "partty", version 1; units "mm", up "Z" (already turned from SolidWorks' Y-up)
+    termcad.json        format "termcad", version 1; units "mm", up "Z" (already turned from SolidWorks' Y-up)
     meshes/<n>.stl     binary STL, one per unique part, in that part's own coordinates (mm)
     preview.png        optional: the file's thumbnail (grey + alpha), when there is no 3D geometry
 
-partty.json:
-    {"format": "partty", "version": 1, "file": "Arm.SLDASM", "source": "solidworks" | "direct",
+termcad.json:
+    {"format": "termcad", "version": 1, "file": "Arm.SLDASM", "source": "solidworks" | "direct",
      "units": "mm", "up": "Z", "note": "...",
      "meshes": [{"file": "meshes/0.stl", "name": "Arm_base", "triangles": 12, "from": "Arm_base.stl"}],
      "instances": [{"mesh": 0, "transform": [16 numbers, row-vector 4x4: p' = [x y z 1] @ M], "tris": [0, 12]}],
@@ -20,7 +20,7 @@ The combined mesh is every instance's mesh, transformed, in instance order; tree
 Reading never extracts anything to disk and never runs anything from the file. Caps: entries, declared
 sizes (one entry and in total), compression ratio, JSON size, tree depth and size, mesh / instance
 counts; names with "..", backslashes, drive letters or a leading "/" make the whole file refused.
-The 150k-triangle drawing budget still applies: over it, meshes are simplified (partty.assembly.simplify)
+The 150k-triangle drawing budget still applies: over it, meshes are simplified (termcad.assembly.simplify)
 and tree ranges remapped.
 """
 from __future__ import annotations
@@ -37,10 +37,10 @@ from pathlib import Path
 
 import numpy as np
 
-from partty.types import LoadError, Model, Node
+from termcad.types import LoadError, Model, Node
 
-FORMAT, VERSION = "partty", 1
-JSON_NAME = "partty.json"
+FORMAT, VERSION = "termcad", 1
+JSON_NAME = "termcad.json"
 MAX_ENTRIES = 10_000
 MAX_JSON = 16 << 20
 MAX_ENTRY = 512 << 20          # one mesh (~10M triangles of binary STL)
@@ -76,7 +76,7 @@ class Bundle:
 
 def to_model(b: Bundle, path, budget: int | None = None) -> Model:
     """Apply instance transforms (vectorised per mesh) into one triangle array, in instance order."""
-    from partty import assembly
+    from termcad import assembly
     budget = assembly.TOTAL_TRIS if budget is None else budget
     path = Path(path)
     warnings = list(b.warnings)
@@ -156,7 +156,7 @@ def stl_bytes(tris: np.ndarray) -> bytes:
     ln = np.linalg.norm(nrm, axis=1, keepdims=True)
     rec["normal"] = np.divide(nrm, ln, out=np.zeros_like(nrm), where=ln > 0)
     rec["v"] = t
-    return b"partty mesh".ljust(80, b"\0") + len(t).to_bytes(4, "little") + rec.tobytes()
+    return b"termcad mesh".ljust(80, b"\0") + len(t).to_bytes(4, "little") + rec.tobytes()
 
 
 def _png(image: np.ndarray) -> bytes:
@@ -233,13 +233,13 @@ def read(path) -> Bundle:
         with zipfile.ZipFile(path) as zf:
             return _read(zf, name)
     except zipfile.BadZipFile as e:
-        raise LoadError(f"{name}: not a valid .partty file (damaged zip: {e}).") from None
+        raise LoadError(f"{name}: not a valid .termcad file (damaged zip: {e}).") from None
     except RecursionError:
-        raise LoadError(f"{name}: partty.json is nested too deeply.") from None
+        raise LoadError(f"{name}: termcad.json is nested too deeply.") from None
 
 
 def _bad(name: str, why: str):
-    raise LoadError(f"{name}: not a valid .partty file ({why}).")
+    raise LoadError(f"{name}: not a valid .termcad file ({why}).")
 
 
 def _read(zf: zipfile.ZipFile, name: str) -> Bundle:
@@ -275,14 +275,14 @@ def _read(zf: zipfile.ZipFile, name: str) -> Bundle:
     try:
         d = json.loads(blob(JSON_NAME, MAX_JSON).decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as e:
-        _bad(name, f"partty.json is not valid JSON: {e}")
+        _bad(name, f"termcad.json is not valid JSON: {e}")
     if not isinstance(d, dict) or d.get("format") != FORMAT:
-        _bad(name, "partty.json is not a partty manifest")
+        _bad(name, "termcad.json is not a termcad manifest")
     ver = d.get("version")
     if not isinstance(ver, int) or ver < 1:
         _bad(name, "no format version")
     if ver > VERSION:
-        raise LoadError(f"{name}: made by a newer partty (format {ver}); this one reads format {VERSION}.")
+        raise LoadError(f"{name}: made by a newer termcad (format {ver}); this one reads format {VERSION}.")
     if d.get("units", "mm") != "mm" or d.get("up", "Z") != "Z":
         _bad(name, "units must be mm and up must be Z")
 

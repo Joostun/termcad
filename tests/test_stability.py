@@ -20,8 +20,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from partty.render import STYLES, Scene, draw
-from partty.types import Camera
+from termcad.render import STYLES, Scene, draw
+from termcad.types import Camera
 from tests.test_render import box, torus
 
 COLS, ROWS = 120, 40
@@ -68,7 +68,7 @@ def test_one_degree_turn_changes_few_cells(name, style):
     if name == "benchy":
         if not BENCHY.exists():
             pytest.skip("samples/3DBenchy.stl not present")
-        from partty.loaders import load
+        from termcad.loaders import load
         scene = Scene(load(BENCHY).tris)
     else:
         scene = SCENES[name]()

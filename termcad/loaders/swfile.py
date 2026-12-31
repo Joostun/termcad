@@ -21,7 +21,7 @@ import zlib
 from pathlib import Path
 from xml.parsers import expat
 
-from partty.types import LoadError
+from termcad.types import LoadError
 
 GB, MB = 1 << 30, 1 << 20
 

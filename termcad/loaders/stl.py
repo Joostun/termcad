@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from partty.types import LoadError, Model
+from termcad.types import LoadError, Model
 
 _VERTEX = re.compile(rb"vertex\s+(\S+)\s+(\S+)\s+(\S+)", re.IGNORECASE)
 _RECORD = np.dtype([("normal", "<f4", 3), ("v", "<f4", (3, 3)), ("attr", "<u2")])  # 50 bytes

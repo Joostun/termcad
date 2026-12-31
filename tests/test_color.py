@@ -7,11 +7,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-import partty.app as app_mod
-from partty import render
-from partty.loaders import stl, threemf
-from partty.render import COLOR_MODES, STYLES, Scene, draw, hex_of, parse_hex
-from partty.types import Camera, Model
+import termcad.app as app_mod
+from termcad import render
+from termcad.loaders import stl, threemf
+from termcad.render import COLOR_MODES, STYLES, Scene, draw, hex_of, parse_hex
+from termcad.types import Camera, Model
 from tests.test_app import TRI as APP_TRI, fake_load, fr, settle, status, tiny_stl  # noqa: F401  (fr is a fixture)
 from tests.test_mesh import TRI, colour_model, mesh, model, write_3mf
 from tests.test_render import box, torus
@@ -147,7 +147,7 @@ def coloured_load(path, cancel=None):
 
 
 async def test_c_cycles_modes_without_refit_one_frame_each(fr, monkeypatch):
-    app = app_mod.Partty("part.stl")
+    app = app_mod.Termcad("part.stl")
     async with app.run_test(size=(100, 30)) as pilot:
         await settle(app, pilot)
         assert app.color_mode == "off" and fr.mode == "off"
@@ -168,7 +168,7 @@ async def test_c_cycles_modes_without_refit_one_frame_each(fr, monkeypatch):
 
 async def test_file_default_and_carry_over(fr, monkeypatch):
     monkeypatch.setattr(app_mod, "load", coloured_load)
-    app = app_mod.Partty("col.3mf")
+    app = app_mod.Termcad("col.3mf")
     async with app.run_test(size=(100, 30)) as pilot:
         await settle(app, pilot)
         assert app.color_mode == "file"                       # default when the file has colours
@@ -194,7 +194,7 @@ async def test_file_default_and_carry_over(fr, monkeypatch):
 
 
 async def test_color_command_hex_list_and_errors(fr):
-    app = app_mod.Partty("part.stl")
+    app = app_mod.Termcad("part.stl")
     async with app.run_test(size=(100, 30)) as pilot:
         await settle(app, pilot)
         fits = len(fr.fits)
@@ -217,11 +217,11 @@ async def test_color_command_hex_list_and_errors(fr):
 
 
 async def test_color_completion_and_listing(fr):
-    from partty.app import CommandList, PathSuggester
+    from termcad.app import CommandList, PathSuggester
     s = PathSuggester()
     assert await s.get_suggestion("/col") == "/color "
     assert await s.get_suggestion("/color di") == "/color direction"
-    app = app_mod.Partty("part.stl")
+    app = app_mod.Termcad("part.stl")
     async with app.run_test(size=(100, 30)) as pilot:
         await settle(app, pilot)
         await pilot.press("slash", "c")
@@ -233,7 +233,7 @@ async def test_color_completion_and_listing(fr):
 
 async def test_no_color_keeps_colors_off(fr, monkeypatch):
     monkeypatch.setattr(app_mod, "load", coloured_load)
-    app = app_mod.Partty("col.3mf")
+    app = app_mod.Termcad("col.3mf")
     app.no_color = True
     async with app.run_test(size=(100, 30)) as pilot:
         await settle(app, pilot)
@@ -244,16 +244,16 @@ async def test_no_color_keeps_colors_off(fr, monkeypatch):
 
 
 async def test_cli_colors_reaches_the_app(monkeypatch):
-    from partty import cli
+    from termcad import cli
     seen = {}
-    monkeypatch.setattr(app_mod.Partty, "run", lambda self: seen.update(pref=self.color_pref, solid=self.solid))
+    monkeypatch.setattr(app_mod.Termcad, "run", lambda self: seen.update(pref=self.color_pref, solid=self.solid))
     assert cli.main(["x.stl", "--colors", "#123456"]) == 0
     assert seen == {"pref": "solid", "solid": (0x12, 0x34, 0x56)}
     assert cli.main(["x.stl", "--colors", "direction"]) == 0 and seen["pref"] == "direction"
 
 
 def test_cli_colors_print(tmp_path, capsys):
-    from partty.cli import main
+    from termcad.cli import main
     f = tmp_path / "t.stl"
     tiny_stl(f)
     assert main([str(f), "--print", "--size", "40x12", "--colors", "direction", "--color"]) == 0

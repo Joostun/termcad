@@ -5,21 +5,21 @@ Route 1 (Windows): an installed SolidWorks, through COM (pywin32):
   and the part's mesh, exported as an STL *copy* into the cache folder;
 - assemblies: the component tree (GetComponents / GetChildren, Name2, suppression, visibility,
   Transform2) and one STL per unique part, placed per copy and fitted to the triangle budget by
-  partty.assembly. An assembly of more than BIG_ASSEMBLY components raises ConfirmNeeded unless
+  termcad.assembly. An assembly of more than BIG_ASSEMBLY components raises ConfirmNeeded unless
   load(..., convert_big=True).
   Documents are opened silent + read-only; ones the user already had open are only read, never closed;
   ones we opened are closed without saving. Nothing ever calls Save on a document.
-  Results are cached as .partty files (partty.loaders.partty_file) keyed by the files they came from.
+  Results are cached as .termcad files (termcad.loaders.termcad_file) keyed by the files they came from.
   Any COM failure falls back to route 2, with a warning saying what failed.
-Route 2 (all platforms): read the file directly (partty.loaders.swfile, with caps):
+Route 2 (all platforms): read the file directly (termcad.loaders.swfile, with caps):
 - assemblies: swXmlContents/COMPINSTANCETREE lists every component with its bounding box and transform;
-  components become boxes, or the .stl/.3mf of the same name beside the assembly (partty.assembly).
+  components become boxes, or the .stl/.3mf of the same name beside the assembly (termcad.assembly).
 - parts: swXmlContents/KeyWords lists the features and sketches by name (no geometry), shown as the tree.
 Route 3: the preview picture saved inside the file, as a flat image (parts, and assemblies whose
 component tree can't be read or has nothing to draw).
 
-Every route produces a partty_file.Bundle (unique meshes + per-copy transforms + tree), which is what
-`partty export` writes and what load() turns into a Model. Feature nodes carry details["icon"], one of
+Every route produces a termcad_file.Bundle (unique meshes + per-copy transforms + tree), which is what
+`termcad export` writes and what load() turns into a Model. Feature nodes carry details["icon"], one of
 ICONS, for the tree panel.
 
 The SolidWorks file is only ever opened for reading; nothing is written next to it.
@@ -40,10 +40,10 @@ from pathlib import Path
 
 import numpy as np
 
-from partty import assembly
-from partty.loaders import partty_file as pf
-from partty.loaders import swfile
-from partty.types import LoadError, Model, Node
+from termcad import assembly
+from termcad.loaders import termcad_file as pf
+from termcad.loaders import swfile
+from termcad.types import LoadError, Model, Node
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 RECORD_SIG = swfile.RECORD_SIG             # tail of the scrambled zip-like local header
@@ -69,7 +69,7 @@ KEYWORDS = "swXmlContents/KeyWords"
 NEEDS_SW_FEATURES = "Feature list needs SolidWorks"
 NEEDS_SW_COMPONENTS = "Component tree needs SolidWorks"
 
-# row-vector (p' = [p 1] @ M): SolidWorks Y-up (x, y, z) -> partty Z-up (x, -z, y)
+# row-vector (p' = [p 1] @ M): SolidWorks Y-up (x, y, z) -> termcad Z-up (x, -z, y)
 Y_UP_TO_Z_UP = np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0], [0, 0, 0, 1]], dtype=np.float64)
 
 
@@ -88,7 +88,7 @@ class ConfirmNeeded(LoadError):
 # ---------------------------------------------------------------- entry points
 
 def load(path, convert_big: bool = False) -> Model:
-    """Model in partty's Z-up millimetres (SolidWorks' front view is partty's front)."""
+    """Model in termcad's Z-up millimetres (SolidWorks' front view is termcad's front)."""
     path = Path(path)
     return pf.to_model(bundle(path, convert_big), path)
 
@@ -185,7 +185,7 @@ MAX_OPEN_EDGE_CHECK = 2_000_000      # triangles; bigger meshes skip the closed-
 def _display_from(f: swfile.SwFile) -> tuple[np.ndarray | None, list[str]]:
     """The newest Contents/DisplayLists copy that decodes to triangles (part coordinates, Y-up mm), and
     warnings about it. Never raises: a decoder failure is a warning and None."""
-    from partty.loaders import swtess
+    from termcad.loaders import swtess
     warnings: list[str] = []
     try:
         for blob in f.stream(swtess.RECORD):
@@ -530,8 +530,8 @@ def _to_brightness(rgba: np.ndarray, tol: float = 0.06) -> np.ndarray | None:
 
 def cache_dir() -> Path:
     if sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
-        return Path(os.environ["LOCALAPPDATA"]) / "partty" / "cache"
-    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "partty"
+        return Path(os.environ["LOCALAPPDATA"]) / "termcad" / "cache"
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "termcad"
 
 
 def cache_key(path: Path) -> str:
@@ -541,7 +541,7 @@ def cache_key(path: Path) -> str:
 
 
 def merge_stls(folder: Path) -> np.ndarray:
-    from partty.loaders.stl import load as load_stl
+    from termcad.loaders.stl import load as load_stl
     files = sorted(p for p in Path(folder).iterdir() if p.suffix.lower() == ".stl")
     if not files:
         raise RuntimeError("no STL was written")
@@ -552,8 +552,8 @@ def merge_stls(folder: Path) -> np.ndarray:
 
 def cache_dir() -> Path:
     if sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
-        return Path(os.environ["LOCALAPPDATA"]) / "partty" / "cache"
-    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "partty"
+        return Path(os.environ["LOCALAPPDATA"]) / "termcad" / "cache"
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "termcad"
 
 
 def cache_key(path: Path, extra: str = "") -> str:
@@ -563,7 +563,7 @@ def cache_key(path: Path, extra: str = "") -> str:
 
 
 def merge_stls(folder: Path) -> np.ndarray:
-    from partty.loaders.stl import load as load_stl
+    from termcad.loaders.stl import load as load_stl
     files = sorted(p for p in Path(folder).iterdir() if p.suffix.lower() == ".stl")
     if not files:
         raise RuntimeError("no STL was written")
@@ -580,7 +580,7 @@ def _stat(path) -> dict:
 
 
 def _cache_file(path: Path) -> Path:
-    return cache_dir() / f"{cache_key(path, f'v{CACHE_VERSION}')}.partty"
+    return cache_dir() / f"{cache_key(path, f'v{CACHE_VERSION}')}.termcad"
 
 
 def _cached(path: Path) -> pf.Bundle | None:
@@ -685,7 +685,7 @@ def _export_doc(com: _Com, doc, name: str) -> np.ndarray:
     its own file name), written into a fresh folder in the cache, read back, folder removed."""
     base = cache_dir() / "export"
     base.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="partty-", dir=base) as tmp:
+    with tempfile.TemporaryDirectory(prefix="termcad-", dir=base) as tmp:
         out = Path(tmp) / ((re.sub(r"[^\w.-]+", "_", name) or "part") + ".stl")
         errors, warnings = com.byref_int(), com.byref_int()
         ok = doc.Extension.SaveAs(str(out), 0, SW_SAVEAS_SILENT | SW_SAVEAS_COPY, com.nothing(), errors, warnings)
@@ -951,7 +951,7 @@ def _part_tris(app, com: _Com, comp, part: assembly.PartDef) -> np.ndarray:
         try:
             cached = cache_dir() / "parts" / f"{cache_key(file, f'{part.config}|v{CACHE_VERSION}')}.stl"
             if cached.is_file():
-                from partty.loaders.stl import load as load_stl
+                from termcad.loaders.stl import load as load_stl
                 return load_stl(cached).tris
         except (OSError, LoadError):
             cached = None
@@ -991,7 +991,7 @@ def _com_assembly(app, com: _Com, doc, path: Path) -> pf.Bundle:
     failed: list[str] = []
     base = cache_dir() / "export"
     base.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="partty-stage-", dir=base) as stage:
+    with tempfile.TemporaryDirectory(prefix="termcad-stage-", dir=base) as stage:
         with _stl_prefs(app):
             for key, comp in w.need.items():
                 part = w.parts[key]
@@ -1022,10 +1022,10 @@ def _com_assembly(app, com: _Com, doc, path: Path) -> pf.Bundle:
     return b
 
 
-# ---------------------------------------------------------------- partty export (runs in the sandbox child)
+# ---------------------------------------------------------------- termcad export (runs in the sandbox child)
 
 def export_target(path, out: str, convert_big: bool = False) -> Model:
-    """Write the .partty for `path` to `out` (the parent renames it into place). Returns a Model holding
+    """Write the .termcad for `path` to `out` (the parent renames it into place). Returns a Model holding
     only a summary: note = JSON {"source", "meshes", "instances", "triangles"}, and the warnings."""
     path = Path(path)
     b = bundle(path, convert_big)

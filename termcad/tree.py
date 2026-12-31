@@ -24,7 +24,7 @@ from textual.strip import Strip
 from textual.widget import Widget
 from textual.widgets import Static
 
-from partty.types import Node
+from termcad.types import Node
 
 ACCENT = "#d97757"
 PANEL_W = 30            # columns, border included

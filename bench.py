@@ -1,11 +1,11 @@
-"""Frame-time benchmark for partty.render. Run: .venv/bin/python bench.py  (exits 1 on FAIL)."""
+"""Frame-time benchmark for termcad.render. Run: .venv/bin/python bench.py  (exits 1 on FAIL)."""
 import sys
 import time
 
 import numpy as np
 
-from partty.render import STYLES, Scene, draw
-from partty.types import Camera
+from termcad.render import STYLES, Scene, draw
+from termcad.types import Camera
 
 BUDGET_MS = 33.0
 COLS, ROWS = 120, 40          # judged against the budget

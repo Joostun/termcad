@@ -28,7 +28,7 @@ from xml.parsers import expat
 
 import numpy as np
 
-from partty.types import LoadError, Model
+from termcad.types import LoadError, Model
 
 MAX_TRIS = 10_000_000  # after expanding components; guards against tiny files that multiply out
 
@@ -140,7 +140,7 @@ def _load(path: Path, zf: zipfile.ZipFile) -> Model:
         note = "no build items; showing all objects"
     total = sum(count(part(ipath, rootpart.name), oid, ()) for ipath, oid, _ in items)
     if total > MAX_TRIS:
-        raise LoadError(f"{name}: too many triangles ({total:,}; partty opens up to {MAX_TRIS:,}).")
+        raise LoadError(f"{name}: too many triangles ({total:,}; termcad opens up to {MAX_TRIS:,}).")
     for ipath, oid, m in items:
         emit(part(ipath, rootpart.name), oid, m, (), oid, None)
 

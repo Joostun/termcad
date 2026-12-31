@@ -1,4 +1,4 @@
-""".partty export / load, its safety caps, `partty export`, ConfirmNeeded across the sandbox, icons."""
+""".termcad export / load, its safety caps, `termcad export`, ConfirmNeeded across the sandbox, icons."""
 import io
 import json
 import time
@@ -8,10 +8,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from partty import cli, sandbox
-from partty.loaders import load, partty_file as pf
-from partty.loaders import solidworks as sw
-from partty.types import LoadError, Node
+from termcad import cli, sandbox
+from termcad.loaders import load, termcad_file as pf
+from termcad.loaders import solidworks as sw
+from termcad.types import LoadError, Node
 from tests import swbuild as b
 from tests.test_solidworks import BBOX, TRI, binary_stl, png_bytes, real_samples
 
@@ -42,13 +42,13 @@ def same_tree(a, c):
 def test_direct_round_trip(tmp_path):
     src = synthetic_asm(tmp_path)
     m = load(src)
-    out = tmp_path / "x.partty"
+    out = tmp_path / "x.termcad"
     sw.export_target(src, str(out))
     bk = load(out)
     assert np.allclose(bk.tris, m.tris, atol=1e-4) and len(bk.tris) == len(m.tris) == 3 * 3 + 12
     assert same_tree(bk.tree, m.tree) and bk.warnings == m.warnings and bk.note == m.note
-    d = json.loads(zipfile.ZipFile(out).read("partty.json"))
-    assert d["format"] == "partty" and d["version"] == 1 and d["source"] == "direct"
+    d = json.loads(zipfile.ZipFile(out).read("termcad.json"))
+    assert d["format"] == "termcad" and d["version"] == 1 and d["source"] == "direct"
     assert d["units"] == "mm" and d["up"] == "Z" and d["file"] == "x.SLDASM"
     assert [x["name"] for x in d["meshes"]] == ["bolt", "plate"] and len(d["instances"]) == 4
     assert "inputs" not in d
@@ -60,8 +60,8 @@ def test_part_export_keeps_preview_and_tree(tmp_path):
                      '<Sketch id="9" Name="Sketch1"/>'])
     src = b.write(tmp_path / "p.SLDPRT", b.record("swXmlContents/KeyWords", kw), b.record("PreviewPNG", png_bytes()))
     m = load(src)
-    sw.export_target(src, str(tmp_path / "p.partty"))
-    bk = load(tmp_path / "p.partty")
+    sw.export_target(src, str(tmp_path / "p.termcad"))
+    bk = load(tmp_path / "p.termcad")
     assert bk.tris is None and bk.image.shape == m.image.shape
     assert np.array_equal(np.isnan(bk.image), np.isnan(m.image))
     assert np.allclose(np.nan_to_num(bk.image), np.nan_to_num(m.image), atol=1 / 255)
@@ -74,8 +74,8 @@ def test_budget_applies_and_ranges_follow(tmp_path):
     bd = pf.Bundle("a.SLDASM", meshes=[("big", big), ("small", np.array([TRI], float))],
                    instances=[(0, np.eye(4)), (1, np.eye(4)), (0, np.eye(4) + np.diag([0, 0, 0, 0]))],
                    tree=[Node("big-1", tris=(0, 4000)), Node("rest", tris=(4000, 8001))])
-    pf.write(bd, tmp_path / "a.partty")
-    m = pf.to_model(pf.read(tmp_path / "a.partty"), tmp_path / "a.partty", budget=1000)
+    pf.write(bd, tmp_path / "a.termcad")
+    m = pf.to_model(pf.read(tmp_path / "a.termcad"), tmp_path / "a.termcad", budget=1000)
     assert len(m.tris) <= 1000
     n0, n1 = m.tree[0].tris, m.tree[1].tris
     assert n0[0] == 0 and n0[1] == n1[0] and n1[1] == len(m.tris)
@@ -94,11 +94,11 @@ def write_zip(path, entries: dict, compression=zipfile.ZIP_DEFLATED):
 def good_entries():
     bd = pf.Bundle("a.SLDASM", meshes=[("m", np.array([TRI], float))], instances=[(0, np.eye(4))],
                    tree=[Node("m-1", kind="component", tris=(0, 1))])
-    return {"partty.json": json.dumps(pf.manifest(bd)), "meshes/0.stl": pf.stl_bytes(np.array([TRI], float))}
+    return {"termcad.json": json.dumps(pf.manifest(bd)), "meshes/0.stl": pf.stl_bytes(np.array([TRI], float))}
 
 
 def test_good_minimal_file(tmp_path):
-    m = load(write_zip(tmp_path / "a.partty", good_entries()))
+    m = load(write_zip(tmp_path / "a.termcad", good_entries()))
     assert len(m.tris) == 1 and m.tree[0].tris == (0, 1)
 
 
@@ -106,22 +106,22 @@ def test_good_minimal_file(tmp_path):
     (lambda e: e.update({"../evil.stl": b"x"}), "unsafe entry name"),
     (lambda e: e.update({"/abs.stl": b"x"}), "unsafe entry name"),
     (lambda e: e.update({"C:/x.stl": b"x"}), "unsafe entry name"),
-    (lambda e: e.update({"partty.json": b"{not json"}), "not valid JSON"),
-    (lambda e: e.update({"partty.json": b"[1, 2]"}), "not a partty manifest"),
-    (lambda e: e.update({"partty.json": b'{"format": "partty", "version": 99}'}), "newer partty"),
+    (lambda e: e.update({"termcad.json": b"{not json"}), "not valid JSON"),
+    (lambda e: e.update({"termcad.json": b"[1, 2]"}), "not a termcad manifest"),
+    (lambda e: e.update({"termcad.json": b'{"format": "termcad", "version": 99}'}), "newer termcad"),
     (lambda e: e.pop("meshes/0.stl"), "missing meshes/0.stl"),
     (lambda e: e.update({"meshes/0.stl": b"short"}), "not a binary STL"),
-    (lambda e: e.pop("partty.json"), "missing partty.json"),
+    (lambda e: e.pop("termcad.json"), "missing termcad.json"),
 ])
 def test_bad_files_refused(tmp_path, change, match):
     e = good_entries()
     change(e)
     with pytest.raises(LoadError, match=match):
-        load(write_zip(tmp_path / "a.partty", e))
+        load(write_zip(tmp_path / "a.termcad", e))
 
 
 def manifest_with(**kw):
-    d = json.loads(good_entries()["partty.json"])
+    d = json.loads(good_entries()["termcad.json"])
     d.update(kw)
     return json.dumps(d)
 
@@ -135,9 +135,9 @@ def manifest_with(**kw):
 ])
 def test_bad_manifest_values(tmp_path, kw, match):
     e = good_entries()
-    e["partty.json"] = manifest_with(**kw)
+    e["termcad.json"] = manifest_with(**kw)
     with pytest.raises(LoadError, match=match):
-        load(write_zip(tmp_path / "a.partty", e))
+        load(write_zip(tmp_path / "a.termcad", e))
 
 
 def test_deep_tree_refused(tmp_path):
@@ -145,18 +145,18 @@ def test_deep_tree_refused(tmp_path):
     for _ in range(pf.MAX_DEPTH + 5):
         node = {"name": "n", "children": [node]}
     e = good_entries()
-    e["partty.json"] = manifest_with(tree=[node])
+    e["termcad.json"] = manifest_with(tree=[node])
     with pytest.raises(LoadError, match="nested"):
-        load(write_zip(tmp_path / "a.partty", e))
-    e["partty.json"] = "[" * 100_000 + "]" * 100_000      # json itself recursing
+        load(write_zip(tmp_path / "a.termcad", e))
+    e["termcad.json"] = "[" * 100_000 + "]" * 100_000      # json itself recursing
     with pytest.raises(LoadError):
-        load(write_zip(tmp_path / "b.partty", e))
+        load(write_zip(tmp_path / "b.termcad", e))
 
 
 def test_zip_bomb_refused_before_inflating(tmp_path, monkeypatch):
     e = good_entries()
     e["meshes/0.stl"] = b"\0" * (8 << 20)                 # 8 MB of zeros -> ~8 KB deflated
-    p = write_zip(tmp_path / "a.partty", e)
+    p = write_zip(tmp_path / "a.termcad", e)
     assert p.stat().st_size < 1 << 16
     monkeypatch.setattr(pf, "MAX_ENTRY", 1 << 20)
     with pytest.raises(LoadError, match="over the limit"):
@@ -173,7 +173,7 @@ def test_zip_bomb_refused_before_inflating(tmp_path, monkeypatch):
 
 def test_lying_declared_size_refused(tmp_path):
     e = good_entries()
-    p = write_zip(tmp_path / "a.partty", e, zipfile.ZIP_STORED)
+    p = write_zip(tmp_path / "a.termcad", e, zipfile.ZIP_STORED)
     data = bytearray(p.read_bytes())
     # shrink the declared size of the mesh in the central directory: reading must not trust it
     with zipfile.ZipFile(p) as zf:
@@ -191,17 +191,17 @@ def test_too_many_entries(tmp_path):
     e = good_entries()
     e.update({f"junk/{i}": b"" for i in range(pf.MAX_ENTRIES + 1)})
     with pytest.raises(LoadError, match="entries"):
-        load(write_zip(tmp_path / "a.partty", e))
+        load(write_zip(tmp_path / "a.termcad", e))
 
 
 def test_write_is_atomic(tmp_path, monkeypatch):
-    out = tmp_path / "a.partty"
+    out = tmp_path / "a.termcad"
     out.write_bytes(b"old")
     bd = pf.Bundle("a", meshes=[("m", np.array([TRI], float))], instances=[(0, np.eye(4))])
     monkeypatch.setattr(pf, "stl_bytes", lambda t: (_ for _ in ()).throw(KeyboardInterrupt()))
     with pytest.raises(KeyboardInterrupt):
         pf.write(bd, out)
-    assert out.read_bytes() == b"old" and [p.name for p in tmp_path.iterdir()] == ["a.partty"]
+    assert out.read_bytes() == b"old" and [p.name for p in tmp_path.iterdir()] == ["a.termcad"]
 
 
 # ---------------------------------------------------------------- ConfirmNeeded through the sandbox
@@ -210,7 +210,7 @@ def confirm_target(path, convert_big=False):
     if not convert_big:
         raise sw.ConfirmNeeded("Arm.SLDASM has 340 components. Convert it through SolidWorks? "
                                "This can take a while.", 340)
-    from partty.types import Model
+    from termcad.types import Model
     return Model(Path(path), tris=np.zeros((1, 3, 3)), note="converted")
 
 
@@ -238,7 +238,7 @@ def test_sandbox_passes_options_to_real_loader(tmp_path):
 def test_cli_export_and_print(tmp_path, capsys):
     src = synthetic_asm(tmp_path)
     assert cli.main(["export", str(src)]) == 0
-    out = tmp_path / "x.partty"
+    out = tmp_path / "x.termcad"
     assert out.is_file()
     said = capsys.readouterr().out
     assert "Wrote" in said and "no SolidWorks" in said
@@ -248,7 +248,7 @@ def test_cli_export_and_print(tmp_path, capsys):
     assert cli.main(["export", str(src), "--force"]) == 0
     assert out.stat().st_mtime_ns >= before
     assert cli.main(["export", str(src), "-o", str(tmp_path / "other")]) == 0
-    assert (tmp_path / "other.partty").is_file()
+    assert (tmp_path / "other.termcad").is_file()
     assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
     capsys.readouterr()
     assert cli.main([str(out), "--print", "--size", "40x12"]) == 0
@@ -325,10 +325,10 @@ ASSEMBLIES = [p for p in real_samples() if p.suffix.lower() == ".sldasm"]
 @pytest.mark.skipif(not ASSEMBLIES, reason="samples/ has no assemblies")
 @pytest.mark.parametrize("path", ASSEMBLIES, ids=lambda p: p.name)
 def test_real_samples_export_and_reload(path, tmp_path):
-    out = tmp_path / (path.stem + ".partty")
+    out = tmp_path / (path.stem + ".termcad")
     before = path.stat().st_mtime_ns
     assert cli.main(["export", str(path), "-o", str(out)]) == 0
-    assert path.stat().st_mtime_ns == before and not path.with_suffix(".partty").exists()
+    assert path.stat().st_mtime_ns == before and not path.with_suffix(".termcad").exists()
     m, bk = load(path), load(out)
     if m.tris is not None:
         assert np.allclose(bk.tris, m.tris, atol=1e-3)
@@ -337,7 +337,7 @@ def test_real_samples_export_and_reload(path, tmp_path):
     assert same_tree(bk.tree, m.tree) and bk.warnings == m.warnings
 
 
-# ---------------------------------------------------------------- saved display meshes (partty.loaders.swtess)
+# ---------------------------------------------------------------- saved display meshes (termcad.loaders.swtess)
 
 import struct  # noqa: E402
 
@@ -379,7 +379,7 @@ def test_part_open_display_mesh_warns(tmp_path):
 
 
 def test_display_decoder_failure_falls_back(tmp_path, monkeypatch):
-    from partty.loaders import swtess
+    from termcad.loaders import swtess
     p = part_with_mesh(tmp_path / "cube.SLDPRT")
     monkeypatch.setattr(swtess, "decode", lambda blob: (_ for _ in ()).throw(ValueError("bad strips")))
     m = sw.load(p)
@@ -410,9 +410,9 @@ def test_assembly_uses_neighbour_part_display_mesh(tmp_path):
     assert other.approx and len(m.tris) == 12 * 2 + 12
     assert np.allclose(m.tris[:12].reshape(-1, 3).min(0), [100, 0, 0])
     assert np.allclose(m.tris[:12].reshape(-1, 3).max(0), [120, 20, 20])
-    out = tmp_path / "a.partty"
+    out = tmp_path / "a.termcad"
     sw.export_target(src, str(out))
-    d = json.loads(zipfile.ZipFile(out).read("partty.json"))
+    d = json.loads(zipfile.ZipFile(out).read("termcad.json"))
     assert [x.get("from") for x in d["meshes"]] == ["cube.sldprt", "box from bounding box"]
     assert np.allclose(load(out).tris, sw.load(src).tris, atol=1e-4)
 
@@ -436,7 +436,7 @@ REAL_PARTS = [p for p in real_samples() if p.suffix.lower() == ".sldprt"]
 @pytest.mark.skipif(not REAL_PARTS, reason="samples/ has no parts")
 @pytest.mark.parametrize("path", REAL_PARTS, ids=lambda p: p.name)
 def test_real_parts_export_display_mesh(path, tmp_path):
-    out = tmp_path / (path.stem + ".partty")
+    out = tmp_path / (path.stem + ".termcad")
     assert cli.main(["export", str(path), "-o", str(out)]) == 0
     m, bk = load(path), load(out)
     assert len(m.tris) and np.allclose(bk.tris, m.tris, atol=1e-3) and same_tree(bk.tree, m.tree)

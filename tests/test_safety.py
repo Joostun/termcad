@@ -8,10 +8,10 @@ import numpy as np
 import psutil
 import pytest
 
-from partty import assembly, sandbox
-from partty.loaders import load, swfile
-from partty.loaders import solidworks as sw
-from partty.types import LoadError
+from termcad import assembly, sandbox
+from termcad.loaders import load, swfile
+from termcad.loaders import solidworks as sw
+from termcad.types import LoadError
 from tests import swbuild as b
 from tests.test_solidworks import binary_stl, png_bytes
 
@@ -109,7 +109,7 @@ def test_file_size_cap(tmp_path, monkeypatch):
 
 
 def test_router_file_size_cap(tmp_path, monkeypatch):
-    import partty.loaders as loaders
+    import termcad.loaders as loaders
     p = tmp_path / "a.stl"
     p.write_bytes(b"x" * 2000)
     monkeypatch.setattr(loaders, "MAX_FILE_BYTES", 1000)
@@ -297,7 +297,7 @@ def test_sandbox_memory_limit(tmp_path, monkeypatch):
         sandbox.load_isolated(tmp_path / "x.sldprt", mem_limit=200 * 2 ** 20, _target=T + "hog")
     assert sandbox.last_stats["outcome"] == "memory"
     assert not _no_children()
-    assert not list(tmp_path.glob("partty-load-*"))
+    assert not list(tmp_path.glob("termcad-load-*"))
 
 
 def test_sandbox_memory_limit_counts_grandchildren(tmp_path):
@@ -345,7 +345,7 @@ def test_sandbox_big_result_fast(tmp_path, monkeypatch):
     assert m.tris.size >= 10_000_000 and m.tris[1, 2, 2] == 17
     assert m.tree[0].children[0].name == "b" and m.warnings == ["w"]
     assert dt < 10
-    assert not list(tmp_path.glob("partty-load-*"))
+    assert not list(tmp_path.glob("termcad-load-*"))
 
 
 def test_sandbox_real_loader(tmp_path):

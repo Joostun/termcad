@@ -546,7 +546,7 @@ def _sample_image(img, cam, w, h):
 
 @cache
 def _source():
-    """partty's own source, whitespace removed, with a per-character RGB array (syntax colours)."""
+    """termcad's own source, whitespace removed, with a per-character RGB array (syntax colours)."""
     text = "\n".join(p.read_text(errors="replace") for p in sorted(Path(__file__).parent.rglob("*.py")))
     chars = np.array(list(text)) if text else np.array(["#"])
     cls = np.full(len(chars), "punct", dtype=object)

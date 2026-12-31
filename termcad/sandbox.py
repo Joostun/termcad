@@ -4,7 +4,7 @@
 
 The child is a fresh interpreter (subprocess of sys.executable: the same on macOS, Linux and Windows,
 and unlike multiprocessing "spawn" it never re-imports the app's __main__) that runs
-partty.loaders.load(path), in its own session (POSIX) / process group without a console (Windows), with
+termcad.loaders.load(path), in its own session (POSIX) / process group without a console (Windows), with
 stdin/stdout/stderr on the null device, so it can't touch the terminal or receive Ctrl-C.
 Every POLL seconds the parent sums the RSS of the child and all its descendants (psutil) and kills the
 whole tree when it passes `mem_limit` (default min(25% of system RAM, 4 GB)), when `timeout` seconds
@@ -40,7 +40,7 @@ from pathlib import Path
 import numpy as np
 import psutil
 
-from partty.types import LoadError, Model
+from termcad.types import LoadError, Model
 
 GB = 1 << 30
 MAX_MEM = 4 * GB
@@ -49,7 +49,7 @@ TIMEOUT = 60.0
 POLL = 0.05
 INPROCESS_STL_BYTES = 2 * 1024 * 1024
 ARRAYS = ("tris", "colors", "image")
-DEFAULT_TARGET = "partty.loaders:load"
+DEFAULT_TARGET = "termcad.loaders:load"
 
 last_stats: dict = {}
 
@@ -68,7 +68,7 @@ SW_TIMEOUT = 600.0          # SolidWorks through COM on Windows: starting it and
 
 def load(path, cancel: threading.Event | None = None, **opts) -> Model:
     """opts: mem_limit / timeout / _target go to load_isolated; the rest (e.g. convert_big=True) to the
-    loader, partty.loaders.load(path, **opts). A ConfirmNeeded from the child is raised again here."""
+    loader, termcad.loaders.load(path, **opts). A ConfirmNeeded from the child is raised again here."""
     p = Path(path).expanduser()
     iso = {k: opts.pop(k) for k in ISOLATION_KW if k in opts}
     try:
@@ -76,7 +76,7 @@ def load(path, cancel: threading.Event | None = None, **opts) -> Model:
     except OSError:
         small_stl = False
     if small_stl:
-        from partty.loaders import load as _load
+        from termcad.loaders import load as _load
         return _load(p, **opts)
     if sys.platform == "win32" and p.suffix.lower() in (".sldprt", ".sldasm"):
         iso.setdefault("timeout", SW_TIMEOUT)
@@ -86,7 +86,7 @@ def load(path, cancel: threading.Event | None = None, **opts) -> Model:
 # ---------------------------------------------------------------- child side
 
 _BOOT = ("import sys, json; d = sys.argv[1]; spec = json.load(open(d + '/spec.json', encoding='utf-8')); "
-         "sys.path[:] = spec['sys_path']; from partty.sandbox import _child_main; _child_main(d, spec)")
+         "sys.path[:] = spec['sys_path']; from termcad.sandbox import _child_main; _child_main(d, spec)")
 
 
 def _resolve(target: str):
@@ -184,7 +184,7 @@ def load_isolated(path, cancel: threading.Event | None = None, mem_limit: int | 
                   timeout: float = TIMEOUT, _target: str = DEFAULT_TARGET, opts: dict | None = None) -> Model:
     path = Path(path).expanduser()
     limit = int(mem_limit or default_mem_limit())
-    outdir = tempfile.mkdtemp(prefix="partty-load-")
+    outdir = tempfile.mkdtemp(prefix="termcad-load-")
     start = time.monotonic()
     peak = 0
     proc = None
@@ -232,7 +232,7 @@ def load_isolated(path, cancel: threading.Event | None = None, mem_limit: int | 
             stats["outcome"] = "error"
             raise LoadError(payload)
         if kind == "confirm":
-            from partty.loaders.solidworks import ConfirmNeeded
+            from termcad.loaders.solidworks import ConfirmNeeded
             stats["outcome"] = "confirm"
             raise ConfirmNeeded(*payload)
         model, meta = payload

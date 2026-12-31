@@ -10,7 +10,7 @@ Rules
 - Geometry of a part: an .stl or .3mf with the same name beside the assembly (case-insensitive, the
   "^Assembly" suffix of virtual parts stripped, or the stem of the part's recorded file path), loaded
   through the normal loaders; else the display mesh saved in the part's own .SLDPRT beside the assembly
-  (matched by the recorded file name; partty.loaders.swtess, experimental); otherwise a 12-triangle box
+  (matched by the recorded file name; termcad.loaders.swtess, experimental); otherwise a 12-triangle box
   from its recorded bounding box (approx=True).
 - Budget: every visible copy is first reserved a box (12 triangles). The rest of the budget is shared
   between parts that have a mesh file, in proportion to (number of copies x bounding-box surface area),
@@ -34,7 +34,7 @@ from pathlib import Path
 
 import numpy as np
 
-from partty.types import LoadError, Model, Node
+from termcad.types import LoadError, Model, Node
 
 TOTAL_TRIS = 150_000
 BOX_TRIS = 12
@@ -169,7 +169,7 @@ def simplify(tris: np.ndarray, target: int) -> np.ndarray:
     radius = float(np.sqrt(((v - centre) ** 2).sum(1).max())) or 1.0
     unit = (tris - centre) / radius
     try:
-        from partty.render import _decimate
+        from termcad.render import _decimate
         out, _ = _decimate(unit, target)
     except Exception:          # fall back to dropping triangles evenly
         out = unit
@@ -248,10 +248,10 @@ def _load_mesh(path: Path) -> np.ndarray:
     _LOADING.append(path)
     try:
         if path.suffix.lower() == ".sldprt":       # display mesh, in the part's own (Y-up) coordinates
-            from partty.loaders.solidworks import display_mesh
+            from termcad.loaders.solidworks import display_mesh
             tris = display_mesh(path)
         else:
-            from partty.loaders import load
+            from termcad.loaders import load
             tris = load(path).tris
     finally:
         _LOADING.pop()
@@ -272,7 +272,7 @@ def build(top: AsmDef, parts: dict[str, PartDef], asms: dict[str, AsmDef], path:
 
     collect, if given, receives "geom" {part key: triangles in part coordinates, as drawn} and
     "instances" [(part key, 4x4 world transform, start, stop)] for every drawn copy, in output order
-    (used by the .partty export)."""
+    (used by the .termcad export)."""
     path = Path(path)
     ctx = _Ctx(parts, asms)
     groups = _expand(top, np.eye(4), "", ctx, [])
