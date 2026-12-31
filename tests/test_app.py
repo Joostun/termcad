@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from textual import events
 
 import partty.app as app_mod
 from partty.app import Partty, Prompt, View, frame_to_strips, norm_yaw, parse_path
@@ -77,11 +78,13 @@ async def test_fifty_arrows_coalesce_and_stop(fr):
     async with app.run_test(size=(80, 30)) as pilot:
         await settle(app, pilot)
         n = fr.draws
-        await pilot.press(*["right"] * 50)
+        for _ in range(50):  # queue all 50 at once, faster than any frame
+            app.post_message(events.Key("right", None))
+        await pilot.pause()
         await pilot.pause()
         assert app.camera.yaw == norm_yaw(-35 + 250) == -145
         used = fr.draws - n
-        assert 1 <= used <= 51
+        assert 1 <= used <= 3
         await pilot.pause(0.3)
         assert fr.draws - n == used
         assert "yaw -145" in status(app)
@@ -222,13 +225,6 @@ def tiny_stl(path):
 
 
 def test_cli_print(tmp_path, capsys):
-    try:
-        import partty.render as real
-        from partty.loaders import stl  # noqa: F401
-    except ImportError:
-        pytest.skip("render/loaders not available yet")
-    if not hasattr(real, "draw"):
-        pytest.skip("render not ready")
     from partty.cli import main
 
     f = tmp_path / "t.stl"

@@ -25,10 +25,7 @@ from textual.widgets import Input, Static
 from partty.loaders import EXTENSIONS, load
 from partty.types import Camera, LoadError
 
-try:
-    from partty import render
-except ImportError:  # render.py is optional while developing; tests patch it
-    render = None
+from partty import render
 
 VIEWS = {
     "front": (0, 0), "back": (180, 0), "left": (90, 0), "right": (-90, 0),
@@ -131,7 +128,7 @@ class PathSuggester(Suggester):
         if cmd == "/view":
             names = list(VIEWS)
         elif cmd == "/style":
-            names = list(render.STYLES) if render else []
+            names = list(render.STYLES)
         elif cmd == "/open":
             return complete_path(arg, value[: len(value) - len(arg)])
         else:
@@ -250,7 +247,7 @@ class Partty(App):
         super().__init__(ansi_color=True)
         self.start_path = path
         self.camera = Camera()
-        self.style = render.STYLES[0] if render else "ascii"
+        self.style = render.STYLES[0]
         self.model = None
         self.scene = None
         self.bbox = None

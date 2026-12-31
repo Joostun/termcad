@@ -1,4 +1,4 @@
-"""Shared contract between loaders, renderer and interface. Frozen: only the lead edits this."""
+"""Shared contract between loaders, renderer and interface."""
 from __future__ import annotations
 
 from dataclasses import dataclass

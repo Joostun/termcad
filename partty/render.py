@@ -97,23 +97,32 @@ def _expand(counts):
     return owner, np.arange(len(owner)) - starts[owner]
 
 
+def _mn(a):
+    """Min over a length-3 last axis; much faster than a.min(-1) for many short rows."""
+    return np.minimum(np.minimum(a[:, 0], a[:, 1]), a[:, 2])
+
+
+def _mx(a):
+    return np.maximum(np.maximum(a[:, 0], a[:, 1]), a[:, 2])
+
+
 def _raster(scene, cam, w, h, aspect):
     """Return (h, w) brightness, NaN where empty. `aspect` = pixel height / pixel width."""
     shade = np.full(h * w, np.nan)
     if scene.n == 0:
         return shade.reshape(h, w)
     r = _rotation(cam.yaw, cam.pitch)
-    p = scene.v @ r.T                                     # (n, 3, 3) view space
+    p = (scene.v.reshape(-1, 3) @ r.T).reshape(-1, 3, 3)   # view space
     s = cam.zoom * min(w, h * aspect) / 2                 # unit sphere diameter fits the view at zoom 1
     x = p[..., 0] * s + w / 2 + cam.pan_x * w
     y = h / 2 - cam.pan_y * h - p[..., 2] * (s / aspect)
     d = -p[..., 1]                                        # bigger = nearer
 
     # Rows whose centres lie in [ymin, ymax); cull triangles that hit no pixel centre or are off-screen.
-    ymin, ymax = y.min(1), y.max(1)
+    ymin, ymax = _mn(y), _mx(y)
     r0 = np.maximum(np.ceil(ymin - 0.5), 0).astype(np.int64)
     r1 = np.minimum(np.ceil(ymax - 0.5) - 1, h - 1).astype(np.int64)
-    keep = (r1 >= r0) & (x.max(1) > 0) & (x.min(1) < w)
+    keep = (r1 >= r0) & (_mx(x) > 0) & (_mn(x) < w)
     idx = np.flatnonzero(keep)
     if len(idx) == 0:
         return shade.reshape(h, w)
@@ -144,8 +153,8 @@ def _raster(scene, cam, w, h, aspect):
     lo_t, hi_t = ylo[t], yhi[t]
     cross = (yc >= lo_t) & (yc < hi_t)
     xs = x0[t] + (yc - lo_t) * slope[t]
-    xl = np.where(cross, xs, np.inf).min(1)
-    xr = np.where(cross, xs, -np.inf).max(1)
+    xl = _mn(np.where(cross, xs, np.inf))
+    xr = _mx(np.where(cross, xs, -np.inf))
     c0 = np.maximum(np.ceil(xl - 0.5), 0).astype(np.int64)
     c1 = np.minimum(np.ceil(xr - 0.5) - 1, w - 1).astype(np.int64)
 
@@ -153,7 +162,7 @@ def _raster(scene, cam, w, h, aspect):
     u, k = _expand(np.maximum(c1 - c0 + 1, 0))
     tri, row, col = t[u], row[u], c0[u] + k
     depth = c[tri] + gx[tri] * (col + 0.5) + gy[tri] * (row + 0.5)
-    depth = np.clip(depth, d.min(1)[tri], d.max(1)[tri])
+    depth = np.clip(depth, _mn(d)[tri], _mx(d)[tri])
 
     # Z-buffer: pack quantised depth (high 32 bits) and triangle index (low 32) into one int64 key.
     q = np.clip((depth + 1.0) * 2.0**30, 0, 2**31 - 1).astype(np.int64)
