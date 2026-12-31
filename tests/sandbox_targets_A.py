@@ -106,3 +106,16 @@ def huge_image(path):
 
 def fine_image(path):
     return Model(path, image=np.full((30, 40), 0.5, np.float32))
+
+
+def hog_after_stop(path):
+    """Once asked to stop (or orphaned), allocates 10 MB at a time up to 400 MB (bounded), then waits."""
+    _mark(path, ".pid", str(os.getpid()))
+    while not stopping.stop_requested():
+        time.sleep(0.02)
+    keep = []
+    for _ in range(40):
+        keep.append(np.ones(10 * 1024 * 1024 // 8))
+        time.sleep(0.02)
+    _mark(path, ".reached")
+    time.sleep(600)

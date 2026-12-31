@@ -50,6 +50,12 @@ def child_pid(p, timeout=15):
 
 
 @pytest.fixture
+def polite(monkeypatch):
+    """The polite stop is for SolidWorks, which only runs on Windows; force it here."""
+    monkeypatch.setattr(sandbox, "POLITE_STOP", True)
+
+
+@pytest.fixture
 def tmpd(tmp_path, monkeypatch):
     d = tmp_path / "tmp"
     d.mkdir()
@@ -158,7 +164,7 @@ def test_default_grace_periods():
     assert sig["stop_grace"].default == 10.0 and sig["child_grace"].default == 30.0
 
 
-def test_cancel_returns_at_once_polite_child_cleans_up(tmp_path, tmpd):
+def test_cancel_returns_at_once_polite_child_cleans_up(tmp_path, tmpd, polite):
     p = tmp_path / "x.sldprt"
     ev, box = threading.Event(), {}
     cancel_when_started(p, ev, box)
@@ -170,7 +176,7 @@ def test_cancel_returns_at_once_polite_child_cleans_up(tmp_path, tmpd):
     assert wait_for(lambda: no_folders(tmpd), 5)
 
 
-def test_cancel_stubborn_child_killed_after_grace(tmp_path, tmpd):
+def test_cancel_stubborn_child_killed_after_grace(tmp_path, tmpd, polite):
     p = tmp_path / "x.sldasm"
     ev, box = threading.Event(), {}
     cancel_when_started(p, ev, box)
@@ -197,7 +203,7 @@ def test_cancel_non_solidworks_killed_at_once(tmp_path, tmpd):
     assert no_folders(tmpd)
 
 
-def test_timeout_polite_child_cleans_up_before_error(tmp_path, tmpd):
+def test_timeout_polite_child_cleans_up_before_error(tmp_path, tmpd, polite):
     p = tmp_path / "x.sldprt"
     t = time.monotonic()
     with pytest.raises(LoadError, match=r"took longer than 1 s"):
@@ -208,7 +214,7 @@ def test_timeout_polite_child_cleans_up_before_error(tmp_path, tmpd):
     assert no_folders(tmpd)
 
 
-def test_timeout_stubborn_child_killed_after_grace(tmp_path, tmpd):
+def test_timeout_stubborn_child_killed_after_grace(tmp_path, tmpd, polite):
     p = tmp_path / "x.sldprt"
     t = time.monotonic()
     with pytest.raises(LoadError, match=r"took longer than 1 s"):
@@ -228,7 +234,7 @@ def test_timeout_non_solidworks_killed_at_once(tmp_path, tmpd):
     assert not alive(child_pid(p))
 
 
-def test_child_exits_on_its_own_after_stop(tmp_path, tmpd):
+def test_child_exits_on_its_own_after_stop(tmp_path, tmpd, polite):
     """The parent waits long, the child's own watchdog ends it child_grace after the stop request."""
     p = tmp_path / "x.sldprt"
     ev, box = threading.Event(), {}
@@ -274,6 +280,7 @@ from pathlib import Path
 from termcad import sandbox
 from termcad.types import LoadError
 tempfile.tempdir = sys.argv[2]
+sandbox.POLITE_STOP = True
 p = Path(sys.argv[1])
 ev = threading.Event()
 def go():
@@ -355,3 +362,32 @@ def test_small_stl_in_process_is_limited_too(tmp_path, monkeypatch):
                         lambda t, c: (t[:10], None if c is None else c[:10], "kept 10"), raising=False)
     m = sandbox.load(p)
     assert len(m.tris) == 10 and m.warnings[-1] == "kept 10"
+
+
+# ---------------------------------------------------------------- review round 1: findings 2 and 5
+
+def test_polite_stop_only_on_windows():
+    assert sandbox.POLITE_STOP == (sys.platform == "win32")
+
+
+def test_cancel_solidworks_killed_at_once_without_solidworks(tmp_path, tmpd, monkeypatch):
+    monkeypatch.setattr(sandbox, "POLITE_STOP", False)
+    p = tmp_path / "x.sldprt"
+    ev, box = threading.Event(), {}
+    cancel_when_started(p, ev, box)
+    with pytest.raises(LoadError, match=r"^Load cancelled\.$"):
+        sandbox.load_isolated(p, cancel=ev, _target=T + "polite")
+    assert not alive(box["pid"]) and no_folders(tmpd)
+    assert not Path(str(p) + ".cleaned").exists()
+
+
+def test_orphaned_child_enforces_memory_limit_itself(tmp_path, tmpd):
+    p = tmp_path / "x.sldprt"
+    env = dict(os.environ, PYTHONPATH=str(ROOT))
+    script = PARENT.replace("child_grace=1.0", "child_grace=20.0, mem_limit=250 << 20")
+    subprocess.run([sys.executable, "-c", script, str(p), str(tmpd), T + "hog_after_stop"], cwd=ROOT, env=env,
+                   timeout=30, check=True)
+    pid = child_pid(p)
+    assert wait_for(lambda: not alive(pid), 10), "orphaned child ran past its memory limit"
+    assert not Path(str(p) + ".reached").exists()
+    assert wait_for(lambda: no_folders(tmpd), 5)
