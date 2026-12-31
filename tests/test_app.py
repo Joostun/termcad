@@ -80,14 +80,27 @@ def status(app):
     return str(app.query_one("#status").render())
 
 
-async def test_idle_draws_nothing(fr):
+async def test_idle_draws_nothing(fr, monkeypatch):
+    details = []
+    plain_draw = fr.draw
+
+    def draw(source, camera, cols, rows, style, detail="full", **kw):   # a renderer with simplified frames
+        details.append(detail)
+        return plain_draw(source, camera, cols, rows, style, **kw)
+
+    monkeypatch.setattr(fr, "draw", draw)
     app = Termcad("part.stl")
     async with app.run_test(size=(80, 30)) as pilot:
         await settle(app, pilot)
-        assert fr.draws >= 1
+        assert fr.draws >= 1 and details[-1] == "full"
         n = fr.draws
         await asyncio.sleep(2)
-        assert fr.draws == n
+        assert fr.draws == n                          # idle after a full frame: nothing at all
+        await pilot.press("right")
+        await pilot.pause()
+        await asyncio.sleep(2)
+        assert details[n:] == ["fast", "full"]        # a turn: one simplified frame, then one full frame
+        assert fr.draws == n + 2                      # and then nothing while idle
 
 
 async def test_fifty_arrows_coalesce_and_stop(fr):

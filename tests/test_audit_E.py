@@ -178,3 +178,123 @@ async def test_too_dense_notice_follows_frame_partial(monkeypatch):
         await pilot.press("left")
         await pilot.pause()
         assert DENSE not in status(app)
+
+
+# ---- 10b: simplified frames while moving, then exactly one full-detail frame -----------------
+from types import SimpleNamespace  # noqa: E402
+
+from textual import events  # noqa: E402
+
+from termcad.app import View  # noqa: E402
+
+
+class DetailRender(FakeRender):
+    """A renderer that takes detail="fast" | "full" (lane B's draw)."""
+
+    def __init__(self):
+        super().__init__()
+        self.details = []
+
+    def draw(self, source, camera, cols, rows, style, detail="full", **kw):
+        self.details.append(detail)
+        return super().draw(source, camera, cols, rows, style, **kw)
+
+
+@pytest.fixture
+def dr(monkeypatch):
+    r = DetailRender()
+    monkeypatch.setattr(app_mod, "render", r)
+    monkeypatch.setattr(app_mod, "load", fake_load)
+    return r
+
+
+async def quiet(pilot, r, seconds=0.6):
+    """Wait past the settle delay; return the frames drawn meanwhile."""
+    n = len(r.details)
+    await pilot.pause(seconds)
+    return r.details[n:]
+
+
+async def test_moving_draws_fast_then_one_full_frame_then_nothing(dr):
+    app = Termcad("part.stl")
+    async with app.run_test(size=(80, 30)) as pilot:
+        await settle(app, pilot)
+        assert dr.details and dr.details[-1] == "full"                   # the loaded part: full detail
+        assert await quiet(pilot, dr) == []                              # no extra frame after it
+        for key in ("right", "shift+up", "ctrl+left", "plus", "minus", "w", "d"):
+            n = len(dr.details)
+            await pilot.press(key)
+            await pilot.pause()
+            assert dr.details[n:] == ["fast"], key                       # one simplified frame per input
+            assert await quiet(pilot, dr) == ["full"], key               # then exactly one full frame
+            assert await quiet(pilot, dr, 1.0) == [], key                # then nothing
+
+
+async def test_keys_held_down_draw_no_full_frame_until_they_stop(dr):
+    app = Termcad("part.stl")
+    async with app.run_test(size=(80, 30)) as pilot:
+        await settle(app, pilot)
+        n = len(dr.details)
+        for _ in range(8):                                               # auto-repeat: a key every 50 ms
+            await pilot.press("right")
+            await pilot.pause(0.05)
+        assert set(dr.details[n:]) == {"fast"} and len(dr.details) - n <= 8
+        assert await quiet(pilot, dr) == ["full"]
+        n = len(dr.details)
+        for _ in range(50):                                              # a burst queued at once
+            app.post_message(events.Key("left", None))
+        await pilot.pause()
+        await pilot.pause()
+        assert set(dr.details[n:]) == {"fast"}
+        assert await quiet(pilot, dr) == ["full"]
+        assert await quiet(pilot, dr, 1.0) == []
+
+
+async def test_drag_and_wheel_settle_to_one_full_frame(dr):
+    app = Termcad("part.stl")
+    async with app.run_test(size=(80, 30)) as pilot:
+        await settle(app, pilot)
+        view = app.query_one(View)
+        n = len(dr.details)
+        view.on_mouse_down(SimpleNamespace(screen_x=5, screen_y=5))
+        for x in range(6, 30):
+            view.on_mouse_move(SimpleNamespace(screen_x=x, screen_y=5, button=1))
+        await pilot.pause()
+        assert dr.details[n:] == ["fast"]
+        view.on_mouse_up(SimpleNamespace())
+        assert await quiet(pilot, dr) == ["full"]
+        view.on_mouse_scroll_up(SimpleNamespace(stop=lambda: None))
+        await pilot.pause()
+        assert dr.details[-1] == "fast"
+        assert await quiet(pilot, dr) == ["full"]
+        assert await quiet(pilot, dr, 1.0) == []
+
+
+async def test_full_detail_inputs_get_no_extra_frame(dr):
+    app = Termcad("part.stl")
+    async with app.run_test(size=(80, 30)) as pilot:
+        await settle(app, pilot)
+        for key in ("1", "m", "x", "c", "r"):                            # preset, style, axes, colour, reset
+            n = len(dr.details)
+            await pilot.press(key)
+            await pilot.pause()
+            assert dr.details[n:] == ["full"], key
+            assert await quiet(pilot, dr) == [], key
+        await pilot.press("right")                                       # a move then a preset before the
+        await pilot.pause()                                              # settle: the preset is full, and
+        await pilot.press("2")                                           # no full frame follows it
+        await pilot.pause()
+        assert dr.details[-2:] == ["fast", "full"]
+        assert await quiet(pilot, dr) == []
+
+
+async def test_renderer_without_detail_is_called_as_before(fr):
+    app = Termcad("part.stl")
+    async with app.run_test(size=(80, 30)) as pilot:
+        await settle(app, pilot)
+        n = fr.draws
+        await pilot.press("right")                                       # FakeRender.draw has no detail=
+        await pilot.pause()
+        assert fr.draws - n == 1
+        await pilot.pause(0.6)
+        assert fr.draws - n == 1                                         # every frame is full: no settle

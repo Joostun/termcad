@@ -3,6 +3,11 @@
 The part never moves on its own: input handlers only change the camera and ask for a
 render; at most one render is pending at a time, so a burst of keys draws one frame.
 
+Detail: while the part is being turned, zoomed or panned (keys, drag, wheel) frames use the renderer's
+simplified mesh (draw(detail="fast")); SETTLE seconds after the last such input one full-detail frame
+is drawn, then nothing. Every other frame (load, preset view, style, colour, resize, tree) is full
+detail and needs no extra frame. A renderer whose draw() has no `detail` argument draws full frames only.
+
 Scale: camera.zoom = fit * user_zoom. `fit` makes the part fill the view and is recomputed
 only on load, reset, preset views, style change and resize, never while turning or changing the colour
 mode, so a turn never changes the scale. The status line shows user_zoom (1.0x = fitted).
@@ -17,6 +22,7 @@ component's centre the pivot: turning, zooming and resizing keep it in the middl
 """
 from __future__ import annotations
 
+import inspect
 import os
 import re
 from pathlib import Path
@@ -99,6 +105,7 @@ COL_W = 30  # width of the left column in the two-column panel
 # half as far as a row: the same hand movement turns the same amount either way.
 DRAG_YAW = 1.5
 DRAG_PITCH = 3.0
+SETTLE = 0.2      # seconds after the last move input: the one full-detail frame
 ARROW_STEP = 5    # degrees per arrow tap
 BIG_STEP = 45     # shift+arrow
 FINE_STEP = 1     # ctrl+arrow (macOS Terminal/iTerm2 option+←/→ arrive as ctrl+←/→ too) or alt+arrow
@@ -495,6 +502,10 @@ class Termcad(App):
         self.confirm = None        # (path, count) while asking whether to convert a big assembly
         self._drawn_highlight = None
         self.partial = False       # the last frame was too dense to draw fully (Frame.partial)
+        self._full_next = True     # a render asked for full detail since the last frame
+        self._drawn_fast = False   # the last frame used the simplified mesh: one full frame is owed
+        self._settle_timer = None
+        self._detail_fn = self._detail_ok = None
 
     def exit(self, *args, **kwargs) -> None:
         """q, /quit and Ctrl+C: stop a running load first, so the process need not wait for it."""
@@ -521,8 +532,13 @@ class Termcad(App):
             self.open_path(Path(self.start_path).expanduser())
 
     # ---- rendering -------------------------------------------------------
-    def request_render(self) -> None:
-        """Schedule one render after the queued input is handled; never more than one."""
+    def request_render(self, moving: bool = False) -> None:
+        """Schedule one render after the queued input is handled; never more than one. `moving`: the
+        input turns, zooms or pans, so the frame may use the simplified mesh (see SETTLE)."""
+        if moving:
+            self._stop_settle()            # still moving: the full-detail frame waits for the input to stop
+        else:
+            self._full_next = True
         if not self._pending:
             self._pending = True
             self.query_one(View).call_later(self._render)
@@ -545,17 +561,46 @@ class Termcad(App):
             if self.pivot is not None and self.scene is not None:
                 self.camera.pan_x, self.camera.pan_y = render.pan_to(self.pivot, self.camera, cols, rows)
             self._drawn_highlight = self.highlight()
+            fast = self._takes_detail() and not self._full_next
+            self._full_next = False
+            extra = {"detail": "fast" if fast else "full"} if self._takes_detail() else {}
             try:
                 frame = render.draw(source, self.camera, cols, rows, self.style, axes=self.axes,
                                     mode=self.color_mode, solid=self.solid,
-                                    highlight=self._drawn_highlight, hidden=self.hidden)
+                                    highlight=self._drawn_highlight, hidden=self.hidden, **extra)
                 view.strips = frame_to_strips(frame)
                 self.partial = bool(getattr(frame, "partial", False))
             except Exception as e:  # a renderer bug must not crash the viewer
                 self.message, self.error = f"draw failed: {e}", True
-                self.partial = False
+                self.partial = fast = False
+            self._drawn_fast = fast
+            self._stop_settle()
+            if fast:
+                self._settle_timer = self.set_timer(SETTLE, self._settle)
         view.refresh()
         self.update_status()
+
+    def _takes_detail(self) -> bool:
+        """Whether render.draw takes detail= (checked once per draw function)."""
+        fn = render.draw
+        if fn is not self._detail_fn:
+            self._detail_fn = fn
+            try:
+                self._detail_ok = "detail" in inspect.signature(fn).parameters
+            except (TypeError, ValueError):
+                self._detail_ok = False
+        return bool(self._detail_ok)
+
+    def _stop_settle(self) -> None:
+        if self._settle_timer is not None:
+            self._settle_timer.stop()
+            self._settle_timer = None
+
+    def _settle(self) -> None:
+        """Input stopped: replace the simplified frame with one full-detail frame (once)."""
+        self._settle_timer = None
+        if self._drawn_fast and not self._pending:
+            self.request_render()
 
     def update_status(self) -> None:
         self.query_one(StatusLine).refresh()
@@ -675,7 +720,7 @@ class Termcad(App):
             return  # e.g. a mouse move inside the same cell: nothing to draw
         c.yaw, c.pitch = yaw, pitch
         self.message = ""
-        self.request_render()
+        self.request_render(moving=True)
 
     def apply_zoom(self) -> None:
         self.camera.zoom = self.fit * self.user_zoom
@@ -689,7 +734,7 @@ class Termcad(App):
         # Enter on a small component may zoom past 50x; +/- then work from there.
         self.user_zoom = max(0.05, min(max(50.0, self.user_zoom), self.user_zoom * f))
         self.apply_zoom()
-        self.request_render()
+        self.request_render(moving=True)
 
     def set_view(self, name: str) -> None:
         if self.flat():
@@ -724,7 +769,7 @@ class Termcad(App):
             self.pivot = None                    # panning leaves the component pivot (pan stays as it is)
             self.camera.pan_x += pans[char][0]
             self.camera.pan_y += pans[char][1]
-            self.request_render()
+            self.request_render(moving=True)
         elif char and char in "1234567":
             self.set_view(list(VIEWS)[int(char) - 1])
         elif char == "m":
