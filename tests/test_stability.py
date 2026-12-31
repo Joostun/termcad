@@ -6,7 +6,6 @@ whose colour moves by more than COLOR_TOL in any channel), worst of VIEWS x {yaw
     style    torus  box   benchy     before this change (same metric)
     hd       0.23   0.23  0.37       (style did not exist)
     ascii    0.21   0.20  0.28       0.20 / 0.88 / 0.36   flat faces snapped a whole ramp step at once
-    color    0.22   0.21  0.28       0.21 / 0.88 / 0.36
     code     0.05   0.05  0.05       0.98 / 0.97 / 0.98   every character shifted when one cell appeared
     blocks   0.05   0.07  0.17       0.04 / 0.07 / 0.18
 
@@ -30,7 +29,7 @@ COLOR_TOL = 24
 VIEWS = [(-35, 30), (60, -20), (123, 45), (10, 75), (-150, 15)]
 BENCHY = Path(__file__).resolve().parent.parent / "samples" / "3DBenchy.stl"
 LIMIT = {  # (torus, box, benchy) worst-view changed fraction for a 1-degree turn
-    "hd": (0.30, 0.30, 0.45), "ascii": (0.28, 0.28, 0.36), "color": (0.28, 0.28, 0.36),
+    "hd": (0.30, 0.30, 0.45), "ascii": (0.28, 0.28, 0.36),
     "code": (0.10, 0.10, 0.10), "blocks": (0.10, 0.12, 0.24),
 }
 
@@ -75,6 +74,14 @@ def test_one_degree_turn_changes_few_cells(name, style):
         scene = SCENES[name]()
     limit = LIMIT[style][["torus", "box", "benchy"].index(name)]
     assert worst_turn(scene, style) < limit
+
+
+@pytest.mark.parametrize("style", STYLES)
+@pytest.mark.parametrize("name", ["torus", "box"])
+def test_direction_colours_stay_put_on_a_turn(name, style):
+    """Direction tint is fixed to the part, so a 1-degree turn changes no more than shading already does."""
+    limit = LIMIT[style][["torus", "box", "benchy"].index(name)]
+    assert worst_turn(SCENES[name](), style, lambda *a: draw(*a, mode="direction")) < limit
 
 
 @pytest.mark.parametrize("style", STYLES)

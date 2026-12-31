@@ -40,7 +40,10 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="partty", description="View CAD parts in the terminal: braille HD, ASCII art or colour blocks.")
     p.add_argument("path", nargs="?", help="file (.stl .3mf .sldprt .sldasm) or folder")
     p.add_argument("--print", action="store_true", help="draw one frame to stdout and exit")
-    p.add_argument("--style", help="hd (default: braille, fine detail), ascii, color, code or blocks")
+    p.add_argument("--style", help="hd (default: braille, fine detail), ascii, code or blocks")
+    p.add_argument("--colors", metavar="MODE",
+                   help="color mode: off, file, direction, solid or a #rrggbb colour (default: file when the "
+                        "file has colors, else off)")
     p.add_argument("--color", action="store_true", help="with --print: add truecolor escapes (plain text otherwise)")
     p.add_argument("--view", default="iso", choices=list(VIEWS))
     p.add_argument("--size", help="COLSxROWS (default: terminal size)")
@@ -51,9 +54,16 @@ def main(argv: list[str] | None = None) -> int:
     a.style = a.style or render.STYLES[0]
     if a.style not in render.STYLES:
         p.error(f"--style must be one of {', '.join(render.STYLES)}")
+    solid = render.DEFAULT_SOLID
+    if a.colors is not None:
+        rgb = render.parse_hex(a.colors) if a.colors.startswith("#") else None
+        if rgb is not None:
+            solid, a.colors = rgb, "solid"
+        elif a.colors not in render.COLOR_MODES:
+            p.error(f"--colors must be one of {', '.join(render.COLOR_MODES)} or a #rrggbb colour")
     if not a.print:
         from partty.app import Partty
-        Partty(a.path, a.style, a.view).run()
+        Partty(a.path, a.style, a.view, color=render.hex_of(solid) if a.colors == "solid" else a.colors).run()
         return 0
 
     if not a.path:
@@ -85,7 +95,11 @@ def main(argv: list[str] | None = None) -> int:
             raise LoadError(f"{path.name}: every triangle has zero area; nothing to draw.")
         if model.tris is not None:
             cam.zoom = render.fit_zoom(source, cam, cols, rows, a.style)  # the part fills the frame
-        frame = render.draw(source, cam, cols, rows, a.style, axes=not a.no_axes)
+        mode = a.colors or ("file" if model.colors is not None else "off")
+        if mode == "file" and model.colors is None:
+            print("partty: This file has no colors", file=sys.stderr)
+            mode = "off"
+        frame = render.draw(source, cam, cols, rows, a.style, axes=not a.no_axes, mode=mode, solid=solid)
     except LoadError as e:
         print(f"partty: {e}", file=sys.stderr)
         return 1

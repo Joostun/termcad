@@ -1,10 +1,16 @@
 """Vectorised orthographic scanline renderer: triangles or a flat image -> Frame of characters.
 
 Pixels are square: SUB_X x SUB_Y = 2 x 4 per terminal cell (a cell is about twice as tall as wide). "hd"
-turns each pixel into one braille dot; ascii/color/code average a cell's 8 pixels (antialiased edges,
+turns each pixel into one braille dot; ascii/code average a cell's 8 pixels (antialiased edges,
 smooth shading); blocks uses one pixel per half block. Shading is Gouraud with crease-aware corner
 normals, so a small turn changes shading smoothly instead of flipping whole facets between ramp levels,
 and every dither is anchored to the screen so its pattern never crawls with the part.
+
+Colour is a separate choice from the style (COLOR_MODES): "off" (white; blocks grey, code syntax colours),
+"file" (the part's own per-triangle colours), "direction" (tint by which way the surface faces, in model
+space, so it is fixed to the part: X red, Y green, Z blue like the axis marker, interpolated per pixel from
+the corner normals so curves blend smoothly) and "solid" (one colour). Colour only tints: the characters
+still carry the shading, and the tint never drops below a readable floor.
 """
 from __future__ import annotations
 
@@ -15,10 +21,12 @@ from pathlib import Path
 
 import numpy as np
 
-from .axes import AXES_MIN, draw_axes
+from .axes import AXES_MIN, AXIS_RGB, draw_axes
 from .types import Camera, Frame
 
-STYLES = ("hd", "ascii", "color", "code", "blocks")
+STYLES = ("hd", "ascii", "code", "blocks")
+COLOR_MODES = ("off", "file", "direction", "solid")
+DEFAULT_SOLID = (255, 136, 0)
 RAMP = np.array(list(".,-~:;=!*#$@"))
 MAX_TRIS = 400_000
 CELL_ASPECT = 2.0      # terminal cell height / width
@@ -51,7 +59,7 @@ def _bayer(n):
 # Ordered dither, anchored to the screen (index by absolute pixel / cell position, never by the part), so a
 # small change in shade flips a few scattered dots or cells instead of a whole face at once.
 BAYER_PX = _bayer(8)       # hd: per pixel; one level step flips 1 dot in 64 (one cell in 8)
-BAYER_CELL = _bayer(4)     # ascii/color: per cell, between the two nearest ramp characters
+BAYER_CELL = _bayer(4)     # ascii: per cell, between the two nearest ramp characters
 DITHER = 0.5               # ramp dither amplitude, in ramp steps
 # Braille bit of the dot at (row, col) inside a cell's 4x2 pixels.
 BRAILLE_BIT = np.array([[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]])
@@ -193,6 +201,20 @@ def _readable(rgb):
     return np.clip(rgb + np.maximum(MIN_LUM - lum, 0)[:, None], 0, 255)
 
 
+def parse_hex(text):
+    """'#rrggbb' or '#rgb' (the '#' optional) -> (r, g, b), or None if it isn't one."""
+    t = str(text).strip().lstrip("#")
+    if len(t) == 3:
+        t = "".join(ch * 2 for ch in t)
+    if len(t) != 6 or any(ch not in "0123456789abcdefABCDEF" for ch in t):
+        return None
+    return int(t[0:2], 16), int(t[2:4], 16), int(t[4:6], 16)
+
+
+def hex_of(rgb):
+    return "#{:02x}{:02x}{:02x}".format(*(int(v) for v in rgb))
+
+
 def _rotation(yaw, pitch):
     a, b = np.radians(yaw % 360), np.radians(pitch % 360)   # a full turn gives the identical matrix
     rz = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]])
@@ -256,10 +278,12 @@ class _Pixels:
         self.depth = self.gx = self.gy = None
         self.scale = 1.0
         self.facing = None                                # (n, 3) face normals turned toward the viewer
+        self.rgb = None                                   # (h, w, 3) direction tint, 0 where empty
 
 
-def _raster(scene, cam, w, h):
-    """Rasterise the scene onto an (h, w) grid of square pixels."""
+def _raster(scene, cam, w, h, direction=False):
+    """Rasterise the scene onto an (h, w) grid of square pixels. direction=True also fills px.rgb with
+    the direction tint, interpolated per pixel like the shade."""
     out = _Pixels(h, w)
     if scene.n == 0 or w == 0 or h == 0:
         return out
@@ -360,6 +384,14 @@ def _raster(scene, cam, w, h):
     shade = sc[inv] + sgx[inv] * hc + sgy[inv] * hr
     out.shade.ravel()[hit] = np.clip(shade, _mn(sh)[inv], _mx(sh)[inv])
     out.tri.ravel()[hit] = g[inv]
+    if direction:
+        out.rgb = np.zeros((h, w, 3))
+        flat = out.rgb.reshape(-1, 3)
+        crgb = _direction_rgb(cn).reshape(-1, 3, 3)       # (used, corner, channel)
+        for ch in range(3):
+            f = np.ascontiguousarray(crgb[:, :, ch])
+            pc, pgx, pgy = _plane(x[used], y[used], f, det[used])
+            flat[hit, ch] = np.clip(pc[inv] + pgx[inv] * hc + pgy[inv] * hr, _mn(f)[inv], _mx(f)[inv])
 
     out.depth = np.zeros((h, w))
     out.gx, out.gy = np.zeros((h, w)), np.zeros((h, w))
@@ -369,6 +401,16 @@ def _raster(scene, cam, w, h):
     out.facing = np.zeros((scene.n, 3))
     out.facing[g] = fn * np.where(fn @ toward < 0, -1.0, 1.0)[:, None]
     return out
+
+
+def _direction_rgb(n):
+    """Direction tint of model-space normals (m, 3): the axis colours weighted by n_i^2 (which sum to 1
+    for a unit normal), so a face along an axis gets that axis's pure colour and curves blend smoothly.
+    The sign is ignored: a face and its back get the same colour, and the colour never depends on the
+    camera. Every mix of the axis colours is well above MIN_LUM, so it stays readable."""
+    w = n * n
+    w /= np.maximum(w.sum(1, keepdims=True), 1e-12)
+    return w @ AXIS_RGB
 
 
 def _edges(px):
@@ -433,7 +475,7 @@ def _source():
     for m in token.finditer(text):                        # once, at first use
         cls[m.start():m.end()] = m.lastgroup
     keep = ~np.char.isspace(chars)
-    rgb = np.array([PALETTE[c] for c in cls[keep]], float).reshape(-1, 3)
+    rgb = _readable(np.array([PALETTE[c] for c in cls[keep]], float).reshape(-1, 3))
     return chars[keep], rgb
 
 
@@ -446,14 +488,12 @@ def _tint(base, lum):
     return base * (TINT_FLOOR + (1 - TINT_FLOOR) * lum)[..., None]
 
 
-def _style(px, style, rows, cols, colors=None, edge=None):
-    """Turn the pixel grid into a Frame. `colors`: (n, 3) per-triangle colour or None; `edge`: hd outline."""
+def _style(px, style, rows, cols, base=None, edge=None):
+    """Turn the pixel grid into a Frame. `base`: tint per pixel (h, w, 3), one colour (3,), or None for
+    the style's own colouring ("off"); `edge`: hd outline."""
     shade = px.shade
     filled = ~np.isnan(shade)
     lum = np.where(filled, shade, 0.0)
-    base = None
-    if colors is not None and px.tri is not None and len(colors):
-        base = np.where(filled[..., None], colors[np.maximum(px.tri, 0)], 0.0)
     if style == "blocks":                                 # BLOCK_SUB^2 pixels per half block
         b = BLOCK_SUB
         count = _cells(filled, 2 * rows, cols, b, b)
@@ -469,7 +509,10 @@ def _style(px, style, rows, cols, colors=None, edge=None):
     count = _cells(filled, rows, cols)
     total = _cells(lum, rows, cols)
     mean = total / np.maximum(count, 1)                   # mean shade of the covered pixels
-    cbase = None if base is None else _cells(base, rows, cols) / np.maximum(count, 1)[..., None]
+    if base is None or base.ndim == 1:
+        cbase = base
+    else:
+        cbase = _cells(base, rows, cols) / np.maximum(count, 1)[..., None]
     if style == "hd":
         density = HD_DENSITY[0] + (HD_DENSITY[1] - HD_DENSITY[0]) * (lum - AMBIENT) / (1 - AMBIENT)
         threshold = np.tile(BAYER_PX, (rows // 2 + 1, cols // 4 + 1))[:4 * rows, :2 * cols]
@@ -480,13 +523,13 @@ def _style(px, style, rows, cols, colors=None, edge=None):
         if cbase is not None:
             fg = np.where((code > 0)[..., None], np.rint(_tint(cbase, mean)), 0).astype(np.uint8)
         return Frame(chars.astype("<U1"), fg=fg)
-    if style in ("ascii", "color"):
+    if style == "ascii":
         cov = total / (SUB_X * SUB_Y)                     # coverage-weighted: edges antialias
         level = cov * (len(RAMP) - 1)
         t = 0.5 + DITHER * (np.tile(BAYER_CELL, (rows // 4 + 1, cols // 4 + 1))[:rows, :cols] - 0.5)
         idx = np.clip(np.floor(level) + (level - np.floor(level) > t), 0, len(RAMP) - 1).astype(int)
         chars = np.where(count > 0, RAMP[idx], " ").astype("<U1")
-        if style == "ascii" or cbase is None:
+        if cbase is None:
             return Frame(chars)
         fg = np.where((count > 0)[..., None], np.rint(_tint(cbase, mean)), 0).astype(np.uint8)
         return Frame(chars, fg=fg)
@@ -495,22 +538,31 @@ def _style(px, style, rows, cols, colors=None, edge=None):
     on = count >= (SUB_X * SUB_Y) // 2
     k = np.arange(rows * cols) % len(src)
     chars = np.where(on.ravel(), src[k], " ").reshape(rows, cols)
-    fg = np.where(on.ravel()[:, None], rgb[k] * mean.ravel()[:, None], 0).reshape(rows, cols, 3)
+    tint = rgb[k] if cbase is None else np.broadcast_to(cbase, (rows, cols, 3)).reshape(-1, 3)
+    fg = np.where(on.ravel()[:, None], _tint(tint, mean.ravel()), 0).reshape(rows, cols, 3)
     return Frame(chars.astype("<U1"), fg=np.rint(fg).astype(np.uint8))
 
 
-def draw(scene_or_image, camera: Camera, cols: int, rows: int, style: str = "hd", axes: bool = False) -> Frame:
+def draw(scene_or_image, camera: Camera, cols: int, rows: int, style: str = "hd", axes: bool = False,
+         mode: str | None = None, solid=DEFAULT_SOLID) -> Frame:
     """Render a Scene (or a 2-D brightness image, NaN = empty) into a cols x rows Frame.
 
+    mode is one of COLOR_MODES; None means "file" when the scene has colours, else "off". "file" without
+    colours and "direction" on a flat image fall back to "off". solid: (r, g, b) for mode "solid".
     axes=True adds the X/Y/Z marker for a Scene in views of at least 40x14 (never for a flat image)."""
     if style not in STYLES:
         raise ValueError(f"unknown style {style!r}; choose one of {', '.join(STYLES)}")
+    is_scene = isinstance(scene_or_image, Scene)
+    colors = scene_or_image.colors if is_scene else None
+    if mode is None:
+        mode = "file" if colors is not None else "off"
+    if mode not in COLOR_MODES:
+        raise ValueError(f"unknown colour mode {mode!r}; choose one of {', '.join(COLOR_MODES)}")
     cols, rows = max(int(cols), 0), max(int(rows), 0)
     w, h = (cols * BLOCK_SUB, rows * 2 * BLOCK_SUB) if style == "blocks" else (cols * SUB_X, rows * SUB_Y)
-    colors, edge = None, None
-    if isinstance(scene_or_image, Scene):
-        px = _raster(scene_or_image, camera, w, h)
-        colors = scene_or_image.colors
+    edge = None
+    if is_scene:
+        px = _raster(scene_or_image, camera, w, h, direction=mode == "direction")
         if style == "hd":
             edge = _edges(px)
     else:
@@ -518,7 +570,15 @@ def draw(scene_or_image, camera: Camera, cols: int, rows: int, style: str = "hd"
         px.tri = None
         if w and h:
             px.shade = _sample_image(scene_or_image, camera, w, h)
-    frame = _style(px, style, rows, cols, colors, edge)
-    if axes and isinstance(scene_or_image, Scene) and cols >= AXES_MIN[0] and rows >= AXES_MIN[1]:
+    base = None
+    if mode == "solid":
+        base = _readable(np.asarray(solid, float).reshape(1, 3))[0]
+    elif mode == "file" and colors is not None and len(colors):
+        filled = px.tri >= 0
+        base = np.where(filled[..., None], colors[np.maximum(px.tri, 0)], 0.0)
+    elif mode == "direction" and px.rgb is not None:
+        base = px.rgb
+    frame = _style(px, style, rows, cols, base, edge)
+    if axes and is_scene and cols >= AXES_MIN[0] and rows >= AXES_MIN[1]:
         frame = draw_axes(frame, camera, style)
     return frame

@@ -284,19 +284,19 @@ def test_scene_keeps_colours_aligned_through_drops_and_decimation():
     assert (d.colors[x > 0.05, 0] > 200).all() and (d.colors[x < -0.05, 2] > 200).all()
 
 
-def test_color_style_tints_and_stays_readable():
+def test_ascii_tints_with_file_colours_and_stays_readable():
     t = box()
     black = Scene(t, np.zeros((len(t), 3), np.uint8))
-    f = draw(black, Camera(), 60, 24, "color")
+    f = draw(black, Camera(), 60, 24, "ascii")
     plain = draw(Scene(t), Camera(), 60, 24, "ascii")
     assert (f.chars == plain.chars).all()                 # same characters as ascii
     lum = f.fg[f.chars != " "] @ np.array([0.299, 0.587, 0.114])
     assert lum.min() > 60                                 # black parts never vanish into a dark terminal
-    red = draw(Scene(t, np.tile([[200, 30, 30]], (len(t), 1)).astype(np.uint8)), Camera(), 60, 24, "color")
+    red = draw(Scene(t, np.tile([[200, 30, 30]], (len(t), 1)).astype(np.uint8)), Camera(), 60, 24, "ascii")
     px = red.fg[red.chars != " "].astype(int)
     assert (px[:, 0] > px[:, 1]).all()
-    assert draw(Scene(t), Camera(), 60, 24, "color").fg is None   # no colours: plain
-    assert draw(Scene(t, np.zeros((len(t), 3), np.uint8)), Camera(), 60, 24, "ascii").fg is None
+    assert draw(Scene(t), Camera(), 60, 24, "ascii").fg is None   # no colours: plain
+    assert draw(Scene(t, np.zeros((len(t), 3), np.uint8)), Camera(), 60, 24, "ascii", mode="off").fg is None
 
 
 # ---------------------------------------------------------------- hd (braille) and fit_zoom

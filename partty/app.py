@@ -4,8 +4,8 @@ The part never moves on its own: input handlers only change the camera and ask f
 render; at most one render is pending at a time, so a burst of keys draws one frame.
 
 Scale: camera.zoom = fit * user_zoom. `fit` makes the part fill the view and is recomputed
-only on load, reset, preset views, style change and resize, never while turning, so a turn
-never changes the scale. The status line shows user_zoom (1.0x = fitted).
+only on load, reset, preset views, style change and resize, never while turning or changing the colour
+mode, so a turn never changes the scale. The status line shows user_zoom (1.0x = fitted).
 """
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ from partty.loaders import EXTENSIONS, load
 from partty.types import Camera, LoadError
 
 from partty import render
+from partty.render import COLOR_MODES, DEFAULT_SOLID, hex_of, parse_hex
 
 ACCENT = "#d97757"  # the one accent colour: prompt, file name, errors
 
@@ -41,13 +42,14 @@ VIEWS = {
 }
 COMMANDS = {
     "/open": "open a file or folder", "/view": "front back left right top bottom iso",
-    "/style": "hd ascii color code blocks", "/info": "details of the open file",
+    "/style": "hd ascii code blocks", "/color": "off file direction solid #rrggbb",
+    "/info": "details of the open file",
     "/help": "keys and commands", "/quit": "leave partty",
 }
 KEY = Style(bold=True, color="bright_white")   # keys: bright bold white
 DESC = Style(color="grey70")                    # descriptions: softer, still easy to read
 HEAD = Style(bold=True, color=ACCENT)
-HINTS = [("←↑↓→", "turn"), ("+/-", "zoom"), ("m", "style")]  # dropped from the right when narrow
+HINTS = [("←↑↓→", "turn"), ("+/-", "zoom"), ("m", "style"), ("c", "color")]  # dropped from the right when narrow
 GAP = "   "
 
 # Help panel: (key, description) rows per group; a key of None is a plain line.
@@ -55,9 +57,10 @@ HELP_GROUPS = {
     "MOVE": [("← →", "turn"), ("↑ ↓", "tilt"), ("shift+↑↓←→", "turn 45°"), ("ctrl+↑↓←→", "turn 1°"),
              ("+ -", "zoom"), ("w a s d", "pan"), ("r", "reset")],
     "VIEW": [("1", "front", "5", "top"), ("2", "back", "6", "bottom"), ("3", "left", "7", "iso"),
-             ("4", "right"), ("m", "change style"), ("x", "axis marker")],
+             ("4", "right"), ("m", "change style"), ("c", "color mode"), ("x", "axis marker")],
     "FILES": [("[", "previous file"), ("]", "next file"), (None, "drop a file to open it"), ("q", "quit")],
-    "COMMANDS": [("/open", "<path>"), ("/view", "<name>"), ("/style", "<name>"), ("/info", "")],
+    "COMMANDS": [("/open", "<path>"), ("/view", "<name>"), ("/style", "<name>"), ("/color", "<mode|#hex>"),
+                 ("/info", "")],
 }
 HELP_COLUMNS = (("MOVE", "FILES"), ("VIEW", "COMMANDS"))
 COL_W = 30  # width of the left column in the two-column panel
@@ -213,6 +216,8 @@ class PathSuggester(Suggester):
             names = list(VIEWS)
         elif cmd == "/style":
             names = list(render.STYLES)
+        elif cmd == "/color":
+            names = list(COLOR_MODES)
         elif cmd == "/open":
             return complete_path(arg, value[: len(value) - len(arg)])
         else:
@@ -392,7 +397,8 @@ class Partty(App):
     """
     BINDINGS = [Binding("ctrl+c", "quit", "Quit", show=False, priority=True)]
 
-    def __init__(self, path: str | Path | None = None, style: str | None = None, view: str = "iso") -> None:
+    def __init__(self, path: str | Path | None = None, style: str | None = None, view: str = "iso",
+                 color: str | None = None) -> None:
         super().__init__(ansi_color=True)
         self.start_path = path
         yaw, pitch = VIEWS[view]
@@ -408,6 +414,17 @@ class Partty(App):
         self.message = ""
         self.error = False  # message is an error: shown in the accent colour
         self.axes = True    # X/Y/Z marker in the corner; x toggles
+        # Colour mode: color_mode is what is drawn; color_pref is the mode the user picked (None = the
+        # default: "file" when the part has colours, else "off"), carried over to the next file.
+        self.solid = DEFAULT_SOLID
+        self.color_pref = None
+        if color:
+            rgb = parse_hex(color) if color.startswith("#") else None
+            if rgb is not None:
+                self.solid, self.color_pref = rgb, "solid"
+            elif color in COLOR_MODES:
+                self.color_pref = color
+        self.color_mode = "off"
         self.generation = 0
         self._pending = False
 
@@ -450,7 +467,9 @@ class Partty(App):
                         self.fit = 1.0
                 self.apply_zoom()
             try:
-                view.strips = frame_to_strips(render.draw(source, self.camera, cols, rows, self.style, axes=self.axes))
+                frame = render.draw(source, self.camera, cols, rows, self.style, axes=self.axes,
+                                    mode=self.color_mode, solid=self.solid)
+                view.strips = frame_to_strips(frame)
             except Exception as e:  # a renderer bug must not crash the viewer
                 self.message, self.error = f"draw failed: {e}", True
         view.refresh()
@@ -467,7 +486,7 @@ class Partty(App):
     def status_text(self, width: int) -> Text:
         z = f"{self.user_zoom:.2f}".rstrip("0")
         z += "0" if z.endswith(".") else ""
-        right = Text(GAP.join((self.view_name(), f"{z}x", self.style)), DESC)
+        right = Text(GAP.join((self.view_name(), f"{z}x", self.style, self.color_label())), DESC)
         help_hint = Text.assemble(("?", KEY), (" help", DESC))
         room = width - len(right) - len(GAP)
         left = Text()
@@ -500,6 +519,51 @@ class Partty(App):
 
     def has_colors(self) -> bool:
         return self.model is not None and self.model.colors is not None and not self.no_color
+
+    def color_label(self) -> str:
+        return hex_of(self.solid) if self.color_mode == "solid" else self.color_mode
+
+    def modes(self) -> list[str]:
+        """Colour modes that make sense for the open part, in c's cycling order."""
+        if self.model is not None and self.model.tris is None:   # flat preview: only white or one colour
+            return ["off", "solid"]
+        return [m for m in COLOR_MODES if m != "file" or self.has_colors()]
+
+    def default_mode(self) -> str:
+        """The mode for a newly opened part: the user's pick where it applies, else file / off."""
+        if self.no_color:
+            return "off"
+        pick = self.color_pref or ("file" if self.has_colors() else "off")
+        return pick if pick in self.modes() else "off"
+
+    def set_color(self, name: str) -> None:
+        """Switch colour mode (or a #hex solid colour). Never refits: only the tint changes."""
+        if self.no_color:
+            self.say("NO_COLOR is set: colors are off")
+            return
+        rgb = parse_hex(name) if name.startswith("#") else None
+        if rgb is not None:
+            self.solid, name = rgb, "solid"
+        elif name not in COLOR_MODES:
+            self.say("colors: " + " ".join(COLOR_MODES) + " #rrggbb", error=True)
+            return
+        if name == "file" and not self.has_colors():
+            self.say("This file has no colors")
+            return
+        if name not in self.modes():
+            self.say(f"{name} colors need a 3D part")
+            return
+        self.color_pref = self.color_mode = name
+        self.say(f"color {self.color_label()}")
+        self.request_render()
+
+    def cycle_color(self) -> None:
+        if self.no_color:
+            self.say("NO_COLOR is set: colors are off")
+            return
+        modes = self.modes()
+        i = modes.index(self.color_mode) if self.color_mode in modes else -1
+        self.set_color(modes[(i + 1) % len(modes)])
 
     # ---- camera ----------------------------------------------------------
     def flat(self) -> bool:
@@ -568,6 +632,8 @@ class Partty(App):
         elif char == "m":
             styles = list(render.STYLES)
             self.set_style(styles[(styles.index(self.style) + 1) % len(styles)] if self.style in styles else styles[0])
+        elif char == "c":
+            self.cycle_color()
         elif char == "x":
             self.axes = not self.axes
             self.request_render()
@@ -656,8 +722,7 @@ class Partty(App):
         c.pan_x, c.pan_y = 0.0, 0.0  # a new part starts fitted and centred; turn and style carry over
         self.user_zoom = 1.0
         self.message, self.error = model.note, False
-        if not self.message and model.colors is not None and not self.no_color:
-            self.message = "has colours: shown in hd, color and blocks"
+        self.color_mode = self.default_mode()   # a picked mode carries over where it applies, else off
         self.query_one("#header", Static).update(self.header_text())
         self.refit()
 
@@ -729,6 +794,11 @@ class Partty(App):
                 self.say(f"style {arg}")
             else:
                 self.say("styles: " + " ".join(render.STYLES))
+        elif cmd == "/color":
+            if arg:
+                self.set_color(arg)
+            else:
+                self.say("colors: " + " ".join(COLOR_MODES) + " #rrggbb   (now " + self.color_label() + ")")
         elif cmd == "/info":
             info = self.info_text()
             self.open_panel(lambda w: Text("\n").join(

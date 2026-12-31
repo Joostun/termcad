@@ -15,7 +15,7 @@ from partty.types import Frame, LoadError, Model
 
 
 class FakeRender:
-    STYLES = ("hd", "ascii", "color", "code", "blocks")
+    STYLES = ("hd", "ascii", "code", "blocks")
     FIT = 2.0  # fit_zoom's answer: the part fills the view at twice the bounding-sphere zoom
 
     def __init__(self):
@@ -27,9 +27,10 @@ class FakeRender:
         self.fits.append((camera.yaw, camera.pitch, cols, rows, style))
         return self.FIT
 
-    def draw(self, source, camera, cols, rows, style, axes=False):
+    def draw(self, source, camera, cols, rows, style, axes=False, mode=None, solid=None):
         self.draws += 1
         self.axes = axes
+        self.mode, self.solid = mode, solid
         chars = np.full((rows, cols), "#", dtype="<U1")
         fg = np.zeros((rows, cols, 3), np.uint8)
         fg[:, : cols // 2] = 200
@@ -116,7 +117,7 @@ async def test_keys(fr):
         assert app.style == "hd"                          # default style is STYLES[0]
         await pilot.press("m")
         assert app.style == "ascii"
-        await pilot.press("m", "m", "m", "m")
+        await pilot.press("m", "m", "m")
         assert app.style == "hd"
         await pilot.press("plus")
         await pilot.pause()
@@ -278,7 +279,7 @@ async def test_colour_hint_and_accent_errors(fr, monkeypatch):
     app = Partty("part.3mf")
     async with app.run_test(size=(100, 30)) as pilot:
         await settle(app, pilot)
-        assert "has colours: shown in hd, color and blocks" in status(app)
+        assert app.color_mode == "file" and status(app).rstrip().endswith("hd   file")
         app.run_command("/open bad.stl")
         await settle(app, pilot)
         assert app.error and "damaged" in status(app)
@@ -302,15 +303,15 @@ def test_status_line_hints_and_view(fr):
     app = Partty()
     app.status_text  # bound method works without mounting for pure formatting
     t = app.status_text(100).plain
-    assert t.startswith("←↑↓→ turn   +/- zoom   m style   ? help") and t.endswith("iso   1.0x   hd")
+    assert t.startswith("←↑↓→ turn   +/- zoom   m style   c color   ? help") and t.endswith("iso   1.0x   hd   off")
     assert len(t) == 100
     app.camera.yaw = -120
     app.camera.pitch = 15
-    assert app.status_text(100).plain.endswith("yaw -120  pitch 15   1.0x   hd")
+    assert app.status_text(100).plain.endswith("yaw -120  pitch 15   1.0x   hd   off")
     app.camera.yaw, app.camera.pitch = 0, 0
     assert "front" in app.status_text(100).plain
     narrow = app.status_text(50).plain                    # hints drop from the right, "? help" stays
-    assert "? help" in narrow and "m style" not in narrow and narrow.endswith("front   1.0x   hd")
+    assert "? help" in narrow and "m style" not in narrow and narrow.endswith("front   1.0x   hd   off")
     assert "? help" in app.status_text(24).plain
     keys = [s for s in app.status_text(100).spans if s.style.bold]
     assert keys                                            # keys are bold
@@ -364,7 +365,7 @@ async def test_slash_lists_matching_commands(fr):
         await pilot.press("s")
         await pilot.pause()
         shown = str(listing.render())
-        assert "/style" in shown and "hd ascii color code blocks" in shown and "/open" not in shown
+        assert "/style" in shown and "hd ascii code blocks" in shown and "/open" not in shown
         await pilot.press("escape")
         await pilot.pause()
         assert not listing.display

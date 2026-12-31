@@ -2,13 +2,26 @@
 
 Handles units, build-item and nested component transforms (row vectors, v' = [x y z 1] @ M,
 child first) and production-extension p:path references to other .model parts in the zip.
+
+Colours, one per triangle. Highest priority first:
+  1. paint: Bambu Studio / OrcaSlicer `paint_color` (PrusaSlicer `slic3rpe:mmu_segmentation`) on a
+     triangle, decoded to its main extruder (see _paint_state);
+  2. a per-triangle material: pid / p1 into basematerials or colorgroup;
+  3. the object's or part's extruder from Metadata/model_settings.config;
+  4. the object's own pid / pindex material.
+Extruder k gets filament_colour[k - 1] from Metadata/project_settings.config, or BODY_PALETTE when the
+file names no filament colours. Extruder colours (3) and paint (1) are only used when the file has
+filament colours or uses at least two extruders, so a plain one-filament project isn't given a made-up
+colour. A file with several bodies and no colours at all gets one BODY_PALETTE colour per body.
 """
 from __future__ import annotations
 
+import json
 import posixpath
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import unquote
 from xml.parsers import expat
@@ -22,6 +35,10 @@ MAX_TRIS = 10_000_000  # after expanding components; guards against tiny files t
 CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
 PROD = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
 MATERIAL = "http://schemas.microsoft.com/3dmanufacturing/material/2015/02"
+SLIC3R = "http://schemas.slic3r.org/3mf/2017/06"
+MAX_CONFIG = 32 << 20     # bytes of a Metadata/*.config we are willing to read
+MAX_PAINT = 1 << 16       # hex digits in one paint code; longer ones are ignored (unpainted)
+MAX_EXTRUDER = 256
 UNITS = {"micron": 0.001, "millimeter": 1.0, "centimeter": 10.0,
          "inch": 25.4, "foot": 304.8, "meter": 1000.0}
 
@@ -78,7 +95,8 @@ def _load(path: Path, zf: zipfile.ZipFile) -> Model:
         return parts[real]
 
     out: list[np.ndarray] = []
-    cols: list[np.ndarray | None] = []  # per emitted body: (n, 3) uint8 from the file, or None
+    bodies: list[tuple[dict, int | None]] = []  # per emitted body: (its object, extruder or None)
+    obj_ext, part_ext = _extruders(zf, files)
     counts: dict = {}
 
     def count(pt: _Part, oid: str, stack: tuple) -> int:
@@ -94,7 +112,8 @@ def _load(path: Path, zf: zipfile.ZipFile) -> Model:
             counts[key] = own + sum(count(part(p, pt.name), c, stack + (key,)) for p, c, _ in obj["comps"])
         return counts[key]
 
-    def emit(pt: _Part, oid: str, m: np.ndarray, stack: tuple) -> None:
+    def emit(pt: _Part, oid: str, m: np.ndarray, stack: tuple, top: str, comp: str | None) -> None:
+        """top: the build item's object id; comp: the first-level component id (a slicer "part")."""
         key = (pt.name, oid)
         if key in stack:
             raise LoadError(f"{name}: component cycle at object {oid} in {pt.name}.")
@@ -107,9 +126,10 @@ def _load(path: Path, zf: zipfile.ZipFile) -> Model:
                 raise LoadError(f"{name}: object {oid} in {pt.name} has triangle indices out of range.")
             tris = v[t] @ m[:3, :3] + m[3, :3]
             out.append(tris)
-            cols.append(obj["c"])
+            ext = part_ext.get((top, comp)) if comp is not None else None
+            bodies.append((obj, ext if ext is not None else obj_ext.get(top)))
         for cpath, cid, cm in obj["comps"]:
-            emit(part(cpath, pt.name), cid, cm @ m, stack + (key,))
+            emit(part(cpath, pt.name), cid, cm @ m, stack + (key,), top, comp if stack else cid)
 
     rootpart = part(root, root)
     note = ""
@@ -122,9 +142,10 @@ def _load(path: Path, zf: zipfile.ZipFile) -> Model:
     if total > MAX_TRIS:
         raise LoadError(f"{name}: too many triangles ({total:,}; partty opens up to {MAX_TRIS:,}).")
     for ipath, oid, m in items:
-        emit(part(ipath, rootpart.name), oid, m, ())
+        emit(part(ipath, rootpart.name), oid, m, (), oid, None)
 
     tris = np.concatenate(out) if out else np.empty((0, 3, 3))
+    cols = _body_colors(bodies, _filaments(zf, files))
     colors = None
     if any(c is not None for c in cols):      # colours from the file; uncoloured bodies get grey
         colors = np.concatenate([c if c is not None else np.full((len(o), 3), DEFAULT_RGB, np.uint8)
@@ -138,6 +159,155 @@ def _load(path: Path, zf: zipfile.ZipFile) -> Model:
     if len(tris) == 0:
         raise LoadError(f"{name}: contains no triangles.")
     return Model(path=path, tris=tris, note=note, colors=colors)
+
+
+def _body_colors(bodies: list[tuple[dict, int | None]], filaments: list) -> list[np.ndarray | None]:
+    """Per body (n, 3) uint8 colours or None, by the priority in the module docstring."""
+    used = set()
+    for obj, ext in bodies:
+        if ext is not None or obj["paint"] is not None:
+            used.add(ext or 1)
+        if obj["paint"] is not None:
+            used.update(np.unique(obj["paint"][obj["paint"] > 0]).tolist())
+    slicer = bool(used) and (bool(filaments) or len(used) >= 2)
+    top = max(used | {1})
+    lut = np.array([DEFAULT_RGB] + [filaments[k - 1] if k <= len(filaments) else BODY_PALETTE[(k - 1) % len(BODY_PALETTE)]
+                                    for k in range(1, top + 1)], np.uint8)
+    result = []
+    for obj, ext in bodies:
+        n, c, mask, paint = len(obj["t"]), obj["c"], obj["cmask"], obj["paint"]
+        if not slicer:
+            result.append(c)
+            continue
+        col = np.empty((n, 3), np.uint8)
+        col[:] = lut[ext or 1]                                  # 3. extruder (over 4. object material)
+        if c is not None and mask is not None:
+            col[mask] = c[mask]                                 # 2. per-triangle material
+        if paint is not None:
+            p = paint > 0
+            col[p] = lut[paint[p]]                              # 1. paint
+        result.append(col)
+    return result
+
+
+def _read_config(zf: zipfile.ZipFile, files: dict[str, str], name: str) -> bytes | None:
+    real = files.get(name.lower())
+    if real is None:
+        return None
+    try:
+        if zf.getinfo(real).file_size > MAX_CONFIG:
+            return None
+        with zf.open(real) as f:
+            return f.read(MAX_CONFIG + 1)[:MAX_CONFIG]
+    except (zipfile.BadZipFile, zlib.error, EOFError, OSError, RuntimeError, NotImplementedError):
+        return None
+
+
+def _extruder(value) -> int | None:
+    try:
+        k = int(str(value).strip())
+    except ValueError:
+        return None
+    return k if 1 <= k <= MAX_EXTRUDER else None     # 0 = "default": inherit
+
+
+def _extruders(zf: zipfile.ZipFile, files: dict[str, str]) -> tuple[dict, dict]:
+    """Bambu / Orca Metadata/model_settings.config: ({object id: extruder}, {(object id, part id): extruder}).
+    A part id is the object's first-level component id in the model. Missing or broken: empty."""
+    data = _read_config(zf, files, "Metadata/model_settings.config")
+    objs, parts = {}, {}
+    if not data:
+        return objs, parts
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        return objs, parts
+
+    def ext_of(el):
+        for md in el.findall("metadata"):
+            if md.get("key") == "extruder":
+                return _extruder(md.get("value"))
+        return None
+
+    for obj in root.findall("object"):
+        oid = obj.get("id")
+        if oid is None:
+            continue
+        e = ext_of(obj)
+        if e is not None:
+            objs[oid] = e
+        for p in obj.findall("part"):
+            pe = ext_of(p)
+            if p.get("id") is not None and pe is not None:
+                parts[(oid, p.get("id"))] = pe
+    return objs, parts
+
+
+def _filaments(zf: zipfile.ZipFile, files: dict[str, str]) -> list[tuple[int, int, int]]:
+    """Filament colours, extruder 1 first, from Metadata/project_settings.config (JSON). Missing: []."""
+    data = _read_config(zf, files, "Metadata/project_settings.config")
+    try:
+        colours = json.loads(data).get("filament_colour") if data else None
+    except (ValueError, AttributeError, RecursionError):
+        return []
+    if not isinstance(colours, list):
+        return []
+    out = []
+    for c in colours[:MAX_EXTRUDER]:
+        try:
+            out.append(_rgb(c) if isinstance(c, str) else DEFAULT_RGB)
+        except ValueError:
+            out.append(DEFAULT_RGB)
+    return out
+
+
+@lru_cache(maxsize=4096)
+def _paint_state(code: str) -> int:
+    """Main state (0 = unpainted, k = extruder k) of a slicer paint code, or 0 if it is malformed.
+
+    The code is PrusaSlicer's TriangleSelector bitstream, which Bambu Studio and OrcaSlicer inherited: hex
+    digits read from the LAST character to the first, each digit's bits least significant first. A
+    triangle is 2 bits of split count; 0 means a leaf, followed by 2 bits of state, or "11" and 4 more
+    bits holding state - 3. A split triangle (1-3 sides) has 2 bits of special side and then its split+1
+    children, depth first. So a whole-triangle state is "4" (1), "8" (2), "0C" (3), "1C" (4) ... "DC" (16).
+    For a subdivided triangle each child counts as an equal share of its parent and the state covering
+    the largest share wins (unpainted included), which is the triangle's main colour."""
+    if not code or len(code) > MAX_PAINT:
+        return 0
+    try:
+        nib = [int(ch, 16) for ch in reversed(code)]
+    except ValueError:
+        return 0
+    end, pos = 4 * len(nib), 0
+
+    def read(k):
+        nonlocal pos
+        if pos + k > end:
+            raise ValueError("paint code ends early")
+        v = 0
+        for i in range(k):
+            b = pos + i
+            v |= ((nib[b >> 2] >> (b & 3)) & 1) << i
+        pos += k
+        return v
+
+    share: dict[int, float] = {}
+    todo = [1.0]
+    try:
+        while todo:
+            w = todo.pop()
+            split = read(2)
+            if split == 0:
+                st = read(2)
+                if st == 3:
+                    st = read(4) + 3
+                share[st] = share.get(st, 0.0) + w
+            else:
+                read(2)
+                todo.extend([w / (split + 1)] * (split + 1))
+    except ValueError:
+        return 0
+    return max(share, key=share.get) if share else 0
 
 
 def _main_model(zf: zipfile.ZipFile, files: dict[str, str], name: str) -> str:
@@ -171,8 +341,9 @@ def _transform(s: str | None, scale: float) -> np.ndarray:
     return m
 
 
-def _tri_colors(pt: _Part, obj: dict, n: int, tprops: list) -> np.ndarray | None:
-    """Per-triangle colours from the object's default property and each triangle's pid/p1, or None."""
+def _tri_colors(pt: _Part, obj: dict, n: int, tprops: list) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Per-triangle colours from the object's default property and each triangle's pid/p1, or None; and
+    a mask of the triangles whose colour came from their own pid/p1 (None if none did)."""
     def look(pid, index):
         group = pt.props.get(pid) if pid is not None else None
         try:
@@ -182,16 +353,18 @@ def _tri_colors(pt: _Part, obj: dict, n: int, tprops: list) -> np.ndarray | None
 
     default = look(obj["pid"], obj["pindex"] if obj["pindex"] is not None else 0)
     if default is None and not tprops:
-        return None
+        return None, None
     colors = np.empty((n, 3), np.uint8)
     colors[:] = default if default is not None else DEFAULT_RGB
-    found = default is not None
+    mask = np.zeros(n, bool)
     for i, pid, p1 in tprops:                 # only triangles that carry a property
         c = look(pid or obj["pid"], p1 if p1 is not None else obj["pindex"])
-        if c is not None:
+        if c is not None and 0 <= i < n:
             colors[i] = c
-            found = True
-    return colors if found else None
+            mask[i] = True
+    if default is None and not mask.any():
+        return None, None
+    return colors, (mask if mask.any() else None)
 
 
 def _parse(zf: zipfile.ZipFile, member: str, name: str) -> _Part:
@@ -200,6 +373,7 @@ def _parse(zf: zipfile.ZipFile, member: str, name: str) -> _Part:
     verts: list[str] = []
     tris: list[str] = []
     tprops: list[tuple] = []  # (triangle index, pid, p1) only for triangles that name a property
+    tpaint: list[tuple] = []  # (triangle index, paint code) only for painted triangles
 
     def start(tag: str, a: dict) -> None:
         ns, _, local = tag.rpartition(" ")
@@ -214,13 +388,17 @@ def _parse(zf: zipfile.ZipFile, member: str, name: str) -> _Part:
         elif local == "triangle":
             if "p1" in a or "pid" in a:
                 tprops.append((len(tris) // 3, a.get("pid"), a.get("p1")))
+            paint = a.get("paint_color") or a.get(SLIC3R + " mmu_segmentation")
+            if paint:
+                tpaint.append((len(tris) // 3, paint))
             tris.extend((a["v1"], a["v2"], a["v3"]))
         elif local == "basematerials":
             state["group"] = pt.props.setdefault(a["id"], [])
         elif local == "base" and state["group"] is not None:
             state["group"].append(_rgb(a.get("displaycolor", "#C8C8C8")))
         elif local == "object":
-            state["obj"] = {"v": None, "t": None, "c": None, "comps": [], "pid": a.get("pid"), "pindex": a.get("pindex")}
+            state["obj"] = {"v": None, "t": None, "c": None, "cmask": None, "paint": None, "comps": [],
+                            "pid": a.get("pid"), "pindex": a.get("pindex")}
             pt.objects[a["id"]] = state["obj"]
         elif local == "component" and state["obj"] is not None:
             state["obj"]["comps"].append(
@@ -245,10 +423,16 @@ def _parse(zf: zipfile.ZipFile, member: str, name: str) -> _Part:
             obj = state["obj"]
             obj["v"] = np.array(verts, dtype=np.float64).reshape(-1, 3) * pt.scale
             obj["t"] = np.array(tris, dtype=np.int64).reshape(-1, 3)
-            obj["c"] = _tri_colors(pt, obj, len(obj["t"]), tprops)
+            obj["c"], obj["cmask"] = _tri_colors(pt, obj, len(obj["t"]), tprops)
+            if tpaint:
+                paint = np.zeros(len(obj["t"]), np.int16)
+                for i, code in tpaint:
+                    paint[i] = _paint_state(code)
+                obj["paint"] = paint if paint.any() else None
             verts.clear()
             tris.clear()
             tprops.clear()
+            tpaint.clear()
         elif local == "object":
             state["obj"] = None
         elif local == "build":
