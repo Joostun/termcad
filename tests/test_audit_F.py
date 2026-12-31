@@ -106,9 +106,18 @@ def test_textual_floor_has_the_apis_termcad_uses():
 
 # ---------------------------------------------------------------- 12: CI workflow
 
+def workflow():
+    import yaml                            # in the test extras: a missing PyYAML must fail, not skip
+    return yaml.safe_load(WORKFLOW.read_text())
+
+
+def test_test_extras_install_pyyaml():
+    extras = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["optional-dependencies"]["test"]
+    assert any(e.lower().startswith("pyyaml") for e in extras)
+
+
 def test_ci_workflow_matrix():
-    yaml = pytest.importorskip("yaml")
-    wf = yaml.safe_load(WORKFLOW.read_text())
+    wf = workflow()
     job = wf["jobs"]["test"]
     m = job["strategy"]["matrix"]
     assert set(m["os"]) == {"ubuntu-latest", "macos-latest", "windows-latest"}
