@@ -62,6 +62,27 @@ FEVIL = EVIL.replace("/", "")                                          # the sam
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
+def add_file(monkeypatch, folder: Path, name: str) -> None:
+    """Create an empty file. Windows refuses control characters in file names: there the folder
+    listing is made to report the name instead, so the same code paths are tested."""
+    import os
+    import sys
+    no_such_names = sys.platform == "win32" or os.environ.get("TERMCAD_TEST_AS_WINDOWS")   # the latter: try it here
+    if not no_such_names or not CONTROL.search(name):
+        (folder / name).write_bytes(b"")
+        return
+    real = app_mod.folder_entries
+
+    def entries(f):
+        out = list(real(f))
+        if Path(f).resolve() == folder.resolve():
+            out.append((name, False, True))
+            out.sort(key=lambda x: x[0].lower())
+        return out
+
+    monkeypatch.setattr(app_mod, "folder_entries", entries)
+
+
 def screen_text(app) -> str:
     strips = app.screen._compositor.render_strips()
     return "\n".join("".join(seg.text for seg in s) for s in strips)
@@ -112,7 +133,7 @@ async def test_file_text_is_cleaned_and_literal_everywhere(fr, monkeypatch, tmp_
         assert "second line" not in status(app)                      # still only the first line
         # completion list: file names with control characters and markup
         for n in (f"a{FEVIL}.stl", "a[b]c.stl", "a[x].stl"):
-            (tmp_path / n).write_bytes(b"")
+            add_file(monkeypatch, tmp_path, n)
         await pilot.press("slash")
         prompt = app.query_one("Prompt")
         prompt.value = f"/open {tmp_path}/a"
@@ -124,8 +145,8 @@ async def test_file_text_is_cleaned_and_literal_everywhere(fr, monkeypatch, tmp_
         assert_safe(screen_text(app))
 
 
-def test_completion_never_suggests_a_name_with_control_characters(tmp_path):
-    (tmp_path / f"z{FEVIL}.stl").write_bytes(b"")
+def test_completion_never_suggests_a_name_with_control_characters(tmp_path, monkeypatch):
+    add_file(monkeypatch, tmp_path, f"z{FEVIL}.stl")
     assert app_mod.complete_path(f"{tmp_path}/z", "/open ") is None
     (tmp_path / "y[b].stl").write_bytes(b"")
     assert app_mod.complete_path(f"{tmp_path}/y", "/open ") == f"/open {tmp_path}/y[b].stl"
