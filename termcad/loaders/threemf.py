@@ -44,6 +44,7 @@ MATERIAL = "http://schemas.microsoft.com/3dmanufacturing/material/2015/02"
 SLIC3R = "http://schemas.slic3r.org/3mf/2017/06"
 MAX_CONFIG = 32 << 20     # bytes of a Metadata/*.config we are willing to read
 MAX_PAINT = 1 << 16       # hex digits in one paint code; longer ones are ignored (unpainted)
+MAX_PAINT_WORK = 500_000  # hex digits of distinct paint codes decoded per file; past it: base colour
 MAX_EXTRUDER = 256
 UNITS = {"micron": 0.001, "millimeter": 1.0, "centimeter": 10.0,
          "inch": 25.4, "foot": 304.8, "meter": 1000.0}
@@ -90,6 +91,7 @@ def _load(path: Path, zf: zipfile.ZipFile) -> Model:
     files = {n.lower(): n for n in zf.namelist()}
     root = _main_model(zf, files, name)
     parts: dict[str, _Part] = {}
+    paint = _PaintBudget()
 
     def part(p: str | None, current: str) -> _Part:
         key = current if not p else p.lstrip("/")
@@ -97,7 +99,7 @@ def _load(path: Path, zf: zipfile.ZipFile) -> Model:
         if real is None:
             raise LoadError(f"{name}: missing model part '{key}'.")
         if real not in parts:
-            parts[real] = _parse(zf, real, name)
+            parts[real] = _parse(zf, real, name, paint)
         return parts[real]
 
     out: list[np.ndarray] = []
@@ -191,6 +193,9 @@ def _load(path: Path, zf: zipfile.ZipFile) -> Model:
     if colors is not None:
         colors = colors[ok]
     warnings = []
+    if paint.over:
+        warnings.append(f"{paint.over:,} painted triangle{'s' if paint.over > 1 else ''} drawn in their base "
+                        "colour (paint too detailed to decode)")
     if skipped:
         n = sum(skipped.values())
         kinds = ", ".join(f"{v} {k}{'s' if v > 1 else ''}" for k, v in sorted(skipped.items()))
@@ -310,6 +315,28 @@ def _filaments(zf: zipfile.ZipFile, files: dict[str, str]) -> list[tuple[int, in
     return out
 
 
+class _PaintBudget:
+    """Decodes paint codes for one file, each distinct code once, up to MAX_PAINT_WORK hex digits in all,
+    so a file of many long distinct codes can't use up the load timeout. Past the budget a triangle's
+    paint is ignored (it keeps its base colour) and counted in `over`."""
+
+    def __init__(self):
+        self.left, self.over, self.seen = MAX_PAINT_WORK, 0, {}
+
+    def state(self, code: str) -> int:
+        st = self.seen.get(code)
+        if st is not None:
+            return st
+        if len(code) > MAX_PAINT:
+            return 0                       # ignored without decoding, as _paint_state does
+        if len(code) > self.left:
+            self.over += 1
+            return 0
+        self.left -= len(code)
+        st = self.seen[code] = _paint_state(code)
+        return st
+
+
 @lru_cache(maxsize=4096)
 def _paint_state(code: str) -> int:
     """Main state (0 = unpainted, k = extruder k) of a slicer paint code, or 0 if it is malformed.
@@ -416,13 +443,14 @@ def _tri_colors(pt: _Part, obj: dict, n: int, tprops: list) -> tuple[np.ndarray 
     return colors, (mask if mask.any() else None)
 
 
-def _parse(zf: zipfile.ZipFile, member: str, name: str) -> _Part:
+def _parse(zf: zipfile.ZipFile, member: str, name: str, budget: _PaintBudget | None = None) -> _Part:
     pt = _Part(member, 1.0)
     state = {"obj": None, "build": False, "group": None}
     verts: list[str] = []
     tris: list[str] = []
     tprops: list[tuple] = []  # (triangle index, pid, p1) only for triangles that name a property
-    tpaint: list[tuple] = []  # (triangle index, paint code) only for painted triangles
+    tpaint: list[tuple] = []  # (triangle index, paint state) only for painted triangles
+    budget = budget or _PaintBudget()
 
     def start(tag: str, a: dict) -> None:
         ns, _, local = tag.rpartition(" ")
@@ -438,8 +466,10 @@ def _parse(zf: zipfile.ZipFile, member: str, name: str) -> _Part:
             if "p1" in a or "pid" in a:
                 tprops.append((len(tris) // 3, a.get("pid"), a.get("p1")))
             paint = a.get("paint_color") or a.get(SLIC3R + " mmu_segmentation")
-            if paint:
-                tpaint.append((len(tris) // 3, paint))
+            if paint:                     # decoded now, so long codes aren't all kept in memory
+                st = budget.state(paint)
+                if st:
+                    tpaint.append((len(tris) // 3, st))
             tris.extend((a["v1"], a["v2"], a["v3"]))
         elif local == "basematerials":
             state["group"] = pt.props.setdefault(a["id"], [])
@@ -475,8 +505,8 @@ def _parse(zf: zipfile.ZipFile, member: str, name: str) -> _Part:
             obj["c"], obj["cmask"] = _tri_colors(pt, obj, len(obj["t"]), tprops)
             if tpaint:
                 paint = np.zeros(len(obj["t"]), np.int16)
-                for i, code in tpaint:
-                    paint[i] = _paint_state(code)
+                for i, st in tpaint:
+                    paint[i] = st
                 obj["paint"] = paint if paint.any() else None
             verts.clear()
             tris.clear()

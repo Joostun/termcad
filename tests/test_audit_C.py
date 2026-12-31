@@ -141,3 +141,38 @@ def test_caps_count_only_parts_that_are_drawn(tmp_path, monkeypatch):
     with pytest.raises(LoadError, match="too many triangles"):
         _bambu(tmp_path, ["normal_part", "modifier_part"])
 
+
+# ---------------------------------------------------------------- slicer paint decoding budget
+
+def _paint_file(path, n, filament=True):
+    """n triangles, each with a distinct maximal-length paint code that decodes slowly (like a hostile
+    file: ~256 KB on disk for n = 2500). Triangle i = 0 has a plain whole-triangle code "8" (extruder 2)."""
+    import zipfile
+    verts = '<vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="0" y="10" z="0"/>'
+    body = "3" * (threemf.MAX_PAINT - 8)
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        if filament:
+            z.writestr("Metadata/project_settings.config", json.dumps({"filament_colour": ["#FF0000", "#00FF00"]}))
+        with z.open("3D/3dmodel.model", "w") as f:
+            f.write(b'<?xml version="1.0"?><model unit="millimeter" xmlns="http://schemas.microsoft.com/'
+                    b'3dmanufacturing/core/2015/02"><resources><object id="1" type="model"><mesh><vertices>'
+                    + verts.encode() + b'</vertices><triangles><triangle v1="0" v2="1" v3="2" paint_color="8"/>')
+            for i in range(n):
+                f.write(f'<triangle v1="0" v2="1" v3="2" paint_color="{i:08X}{body}"/>'.encode())
+            f.write(b'</triangles></mesh></object></resources><build><item objectid="1"/></build></model>')
+    return path
+
+
+def test_paint_decoding_is_bounded_per_file(tmp_path):
+    p = _paint_file(tmp_path / "paint.3mf", 2500)
+    assert p.stat().st_size < 300_000
+    r = _load_in_child(p)
+    assert r.get("tris") == 2501, r
+    assert r["colors"] == [[0, 255, 0], [[255, 0, 0]]]       # short code still decoded; the rest: base colour
+    assert len(r["warnings"]) == 1 and "painted triangles drawn in their base colour" in r["warnings"][0]
+    assert r["seconds"] < 1.0, r
+
+
+def test_paint_within_budget_has_no_warning(tmp_path):
+    m = threemf.load(_paint_file(tmp_path / "p.3mf", 2))
+    assert m.warnings == [] and m.colors[0].tolist() == [0, 255, 0]
