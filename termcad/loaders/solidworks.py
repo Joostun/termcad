@@ -534,28 +534,6 @@ def cache_dir() -> Path:
     return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "termcad"
 
 
-def cache_key(path: Path) -> str:
-    st = path.stat()
-    text = f"{path.resolve()}|{st.st_size}|{st.st_mtime_ns}"
-    return hashlib.sha256(text.encode()).hexdigest()[:32]
-
-
-def merge_stls(folder: Path) -> np.ndarray:
-    from termcad.loaders.stl import load as load_stl
-    files = sorted(p for p in Path(folder).iterdir() if p.suffix.lower() == ".stl")
-    if not files:
-        raise RuntimeError("no STL was written")
-    return np.concatenate([load_stl(p).tris for p in files]).astype(np.float64)
-
-
-# ---------------------------------------------------------------- route 1: SolidWorks COM
-
-def cache_dir() -> Path:
-    if sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
-        return Path(os.environ["LOCALAPPDATA"]) / "termcad" / "cache"
-    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "termcad"
-
-
 def cache_key(path: Path, extra: str = "") -> str:
     st = path.stat()
     text = f"{path.resolve()}|{st.st_size}|{st.st_mtime_ns}|{extra}"
