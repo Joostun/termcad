@@ -51,6 +51,7 @@ class Frame:
     chars: np.ndarray                 # (rows, cols) of '<U1'
     fg: np.ndarray | None = None      # (rows, cols, 3) uint8, None = white
     bg: np.ndarray | None = None
+    partial: bool = False             # True when the part was too dense to draw fully this frame
 
 
 # loaders:  load(path) -> Model            exactly one of tris / image is set
