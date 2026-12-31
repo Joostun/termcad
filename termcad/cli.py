@@ -198,7 +198,8 @@ def main(argv: list[str] | None = None) -> int:
         if mode == "file" and model.colors is None:
             say("termcad: This file has no colors")
             mode = "off"
-        frame = render.draw(source, cam, cols, rows, a.style, axes=not a.no_axes, mode=mode, solid=solid)
+        frame = render.draw(source, cam, cols, rows, a.style, axes=not a.no_axes, mode=mode, solid=solid,
+                            detail="full")   # one still frame: full detail
     except LoadError as e:
         say(f"termcad: {e}")
         return 1

@@ -64,3 +64,32 @@ def test_frame_partial_defaults_false():
     import numpy as np
     f = Frame(np.full((1, 1), " "))
     assert f.partial is False
+
+
+# ---------------------------------------------------------------- integration (Phase 2)
+
+def test_print_draws_full_detail(tmp_path, monkeypatch, capsys):
+    """--print is one still frame: it must use the full-detail mesh, not the moving one."""
+    from termcad import cli, render
+    from tests.test_mesh import mesh, model, write_3mf
+    p = write_3mf(tmp_path / "a.3mf", {"3D/3dmodel.model": model(
+        f'<resources><object id="1">{mesh()}</object></resources><build><item objectid="1"/></build>')})
+    seen = []
+    real = render.draw
+
+    def spy(*a, **kw):
+        seen.append(kw.get("detail", "fast"))
+        return real(*a, **kw)
+    monkeypatch.setattr(render, "draw", spy)
+    assert cli.main([str(p), "--print", "--size", "30x10"]) == 0
+    assert seen == ["full"]
+
+
+def test_claude_worktrees_are_ignored():
+    import subprocess
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    r = subprocess.run(["git", "check-ignore", "-q", "--no-index", ".claude/worktrees/x/a.py"], cwd=root)
+    if r.returncode == 128:
+        pytest.skip("not a git checkout")
+    assert r.returncode == 0

@@ -57,6 +57,8 @@ class Frame:
 # loaders:  load(path) -> Model            exactly one of tris / image is set
 # render:   Scene(tris)                    centred, scaled, normals precomputed
 #           draw(scene_or_image, camera, cols, rows, style) -> Frame
+#                                          detail="fast" (simplified, while moving) | "full" (still frames);
+#                                          Frame.partial is True when the per-frame work budget was hit
 #           fit_zoom(scene, camera, cols, rows, style) -> float
 #                                          zoom that makes the part fill the view at this camera
 # axes:     draw_axes(frame, camera, style) -> Frame   X/Y/Z marker, bottom-left

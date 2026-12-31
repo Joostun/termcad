@@ -7,3 +7,5 @@ dist/
 # samples/ holds third-party downloads: never commit them. Only the generator script is tracked.
 samples/*
 !samples/make_samples.py
+# git worktrees of the parallel builders (Claude Code)
+.claude/
