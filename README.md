@@ -12,9 +12,16 @@ partty                     # empty viewer; type /open <path>
 partty bracket.stl         # open a file
 partty ~/parts/            # open the first part in a folder; [ and ] browse
 partty bracket.stl --print --style ascii --view iso --size 100x40   # print one frame and exit
+partty part.3mf --print --style color --color                       # same, with truecolor escapes
 ```
 
-Works in Windows Terminal, macOS Terminal/iTerm2 and Linux terminals. Truecolor is needed for the `code` and `blocks` styles to look right.
+Works in Windows Terminal, macOS Terminal/iTerm2 and Linux terminals. Truecolor is needed for the `color`, `code` and `blocks` styles to look right.
+
+## Colour
+
+`ascii` (the default) is plain white characters. The `color` style uses the same characters tinted with the part's colours: 3MF `basematerials` and `colorgroup` colours, or one distinct colour per body for a multi-body 3MF without colours. `blocks` uses them too. When a file has colours the status line says so. STL has no colours.
+
+partty respects [`NO_COLOR`](https://no-color.org): the interactive viewer goes monochrome. `--print` writes plain text unless you pass `--color`; an explicit `--color` wins over `NO_COLOR`.
 
 ## Keys
 
@@ -25,7 +32,7 @@ Works in Windows Terminal, macOS Terminal/iTerm2 and Linux terminals. Truecolor 
 | `+` / `-` | Zoom |
 | `w` `a` `s` `d` | Pan |
 | `1`–`7` | Front, back, left, right, top, bottom, iso |
-| `m` | Next style (`ascii`, `code`, `blocks`) |
+| `m` | Next style (`ascii`, `color`, `code`, `blocks`) |
 | `r` | Reset view |
 | `[` / `]` | Previous / next part in the folder |
 | `/` | Go to the prompt |
@@ -34,7 +41,7 @@ Works in Windows Terminal, macOS Terminal/iTerm2 and Linux terminals. Truecolor 
 
 ## Commands
 
-`/open <path>`, `/view <front|back|left|right|top|bottom|iso>`, `/style <ascii|code|blocks>`, `/info`, `/help`, `/quit`. Tab or Right arrow accepts a completion. You can also paste or drop a file path into the terminal: quotes, escaped spaces and `file://` URLs are handled.
+`/open <path>`, `/view <front|back|left|right|top|bottom|iso>`, `/style <ascii|color|code|blocks>`, `/info`, `/help`, `/quit`. Tab or Right arrow accepts a completion. You can also paste or drop a file path into the terminal: quotes, escaped spaces and `file://` URLs are handled.
 
 ## SolidWorks
 

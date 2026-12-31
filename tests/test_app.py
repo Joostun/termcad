@@ -15,11 +15,11 @@ from partty.types import Frame, LoadError, Model
 
 
 class FakeRender:
-    STYLES = ("ascii", "code", "blocks")
+    STYLES = ("ascii", "color", "code", "blocks")
 
     def __init__(self):
         self.draws = 0
-        self.Scene = lambda tris: SimpleNamespace(n=len(tris))
+        self.Scene = lambda tris, colors=None: SimpleNamespace(n=len(tris))
 
     def draw(self, source, camera, cols, rows, style):
         self.draws += 1
@@ -107,8 +107,8 @@ async def test_keys(fr):
             await pilot.press(key)
             assert (app.camera.yaw, app.camera.pitch) == (yaw, pitch)
         await pilot.press("m")
-        assert app.style == "code"
-        await pilot.press("m", "m")
+        assert app.style == "color"
+        await pilot.press("m", "m", "m")
         assert app.style == "ascii"
         await pilot.press("plus")
         assert app.camera.zoom == pytest.approx(1.25)
@@ -250,3 +250,26 @@ def test_cli_passes_style_and_view_to_app(monkeypatch):
     assert seen["style"] == "blocks" and (seen["cam"].yaw, seen["cam"].pitch) == (0, 90)
     with pytest.raises(SystemExit):
         cli.main(["x.stl", "--style", "nope"])
+
+
+def test_cli_print_plain_unless_color(tmp_path, capsys):
+    from partty.cli import main
+    f = tmp_path / "t.stl"
+    tiny_stl(f)
+    assert main([str(f), "--print", "--style", "code", "--size", "40x12"]) == 0
+    assert "\x1b[" not in capsys.readouterr().out
+    assert main([str(f), "--print", "--style", "code", "--size", "40x12", "--color"]) == 0
+    assert "\x1b[" in capsys.readouterr().out
+
+
+async def test_colour_hint_and_accent_errors(fr, monkeypatch):
+    monkeypatch.setattr(app_mod, "load", lambda p: Model(Path(p), tris=TRI.copy(), colors=np.zeros((1, 3), np.uint8))
+                        if not Path(p).name.startswith("bad") else fake_load(p))
+    app = Partty("part.3mf")
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(app, pilot)
+        assert "/style color" in status(app)
+        app.run_command("/open bad.stl")
+        await settle(app, pilot)
+        assert app.error and "damaged" in status(app)
+        assert "/style color" in status(app)               # old part kept, hint kept

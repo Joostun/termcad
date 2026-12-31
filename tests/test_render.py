@@ -240,3 +240,37 @@ def test_decimation_keeps_shading_smooth():
     a, b = levels(full, Camera(), 120, 60), levels(dec, Camera(), 120, 60)
     both = (a >= 0) & (b >= 0)
     assert np.mean(np.abs(a - b)[both] > 2) < 0.02       # >2 ramp steps off on under 2% of pixels
+
+
+# ---------------------------------------------------------------- colour
+
+def test_scene_keeps_colours_aligned_through_drops_and_decimation():
+    tris = np.concatenate([box(), [[[0, 0, 0], [1, 1, 1], [2, 2, 2]]], [[[np.nan, 0, 0], [1, 0, 0], [0, 1, 0]]]])
+    colors = np.zeros((len(tris), 3), np.uint8)
+    colors[:6] = (255, 0, 0)
+    colors[6:12] = (0, 0, 255)
+    s = Scene(tris, colors)
+    assert s.colors.shape == (12, 3)
+    assert (s.colors[:6, 0] > s.colors[:6, 2]).all() and (s.colors[6:, 2] > s.colors[6:, 0]).all()
+    t = torus(1000, 500)                                  # 1M triangles, decimated
+    half = (t[:, :, 0].mean(1) > 0)
+    c = np.where(half[:, None], [[255, 0, 0]], [[0, 0, 255]]).astype(np.uint8)
+    d = Scene(t, c)
+    assert d.colors.shape == (d.n, 3)
+    x = d.v[:, :, 0].mean(1)
+    assert (d.colors[x > 0.05, 0] > 200).all() and (d.colors[x < -0.05, 2] > 200).all()
+
+
+def test_color_style_tints_and_stays_readable():
+    t = box()
+    black = Scene(t, np.zeros((len(t), 3), np.uint8))
+    f = draw(black, Camera(), 60, 24, "color")
+    plain = draw(Scene(t), Camera(), 60, 24, "ascii")
+    assert (f.chars == plain.chars).all()                 # same characters as ascii
+    lum = f.fg[f.chars != " "] @ np.array([0.299, 0.587, 0.114])
+    assert lum.min() > 60                                 # black parts never vanish into a dark terminal
+    red = draw(Scene(t, np.tile([[200, 30, 30]], (len(t), 1)).astype(np.uint8)), Camera(), 60, 24, "color")
+    px = red.fg[red.chars != " "].astype(int)
+    assert (px[:, 0] > px[:, 1]).all()
+    assert draw(Scene(t), Camera(), 60, 24, "color").fg is None   # no colours: plain
+    assert draw(Scene(t, np.zeros((len(t), 3), np.uint8)), Camera(), 60, 24, "ascii").fg is None

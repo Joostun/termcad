@@ -40,7 +40,8 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="partty", description="View CAD parts as ASCII art in the terminal.")
     p.add_argument("path", nargs="?", help="file (.stl .3mf .sldprt .sldasm) or folder")
     p.add_argument("--print", action="store_true", help="draw one frame to stdout and exit")
-    p.add_argument("--style", default="ascii", help="ascii, code or blocks")
+    p.add_argument("--style", default="ascii", help="ascii, color, code or blocks")
+    p.add_argument("--color", action="store_true", help="with --print: add truecolor escapes (plain text otherwise)")
     p.add_argument("--view", default="iso", choices=list(VIEWS))
     p.add_argument("--size", help="COLSxROWS (default: terminal size)")
     a = p.parse_args(argv)
@@ -77,7 +78,7 @@ def main(argv: list[str] | None = None) -> int:
         model = load(path)
         yaw, pitch = VIEWS[a.view]
         cam = Camera(yaw=yaw, pitch=pitch)
-        source = render.Scene(model.tris) if model.tris is not None else model.image
+        source = render.Scene(model.tris, model.colors) if model.tris is not None else model.image
         frame = render.draw(source, cam, cols, rows, a.style)
     except LoadError as e:
         print(f"partty: {e}", file=sys.stderr)
@@ -88,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
     if model.note:
         print(model.note, file=sys.stderr)
     try:
-        print(ansi(frame, plain=not sys.stdout.isatty()))
+        print(ansi(frame, plain=not a.color))
         sys.stdout.flush()
     except BrokenPipeError:  # e.g. piped into `head`
         sys.stdout = open(os.devnull, "w")

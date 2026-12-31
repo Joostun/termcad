@@ -27,6 +27,8 @@ from partty.types import Camera, LoadError
 
 from partty import render
 
+ACCENT = "#d97757"  # the one accent colour: prompt, file name, errors
+
 VIEWS = {
     "front": (0, 0), "back": (180, 0), "left": (90, 0), "right": (-90, 0),
     "top": (0, 90), "bottom": (0, -90), "iso": (-35, 30),
@@ -236,10 +238,10 @@ class View(Widget, can_focus=True):
 
 class Partty(App):
     CSS = """
-    #header { border: round $accent; border-title-color: $accent; height: 3; padding: 0 1; }
+    #header { border: round $foreground 50%; border-title-color: #d97757; height: 3; padding: 0 1; }
     #status { height: auto; padding: 0 2; color: $text-muted; }
     Prompt { border: round $foreground 50%; height: 3; }
-    Prompt:focus { border: round $accent; }
+    Prompt:focus { border: round #d97757; }
     """
     BINDINGS = [Binding("ctrl+c", "quit", "Quit", show=False, priority=True)]
 
@@ -254,6 +256,7 @@ class Partty(App):
         self.bbox = None
         self.current: Path | None = None  # last file asked for, for [ / ] browsing
         self.message = ""
+        self.error = False  # message is an error: shown in the accent colour
         self.generation = 0
         self._pending = False
 
@@ -287,7 +290,7 @@ class Partty(App):
             try:
                 view.strips = frame_to_strips(render.draw(source, self.camera, cols, rows, self.style))
             except Exception as e:  # a renderer bug must not crash the viewer
-                self.message = f"draw failed: {e}"
+                self.message, self.error = f"draw failed: {e}", True
         view.refresh()
         self.update_status()
 
@@ -297,16 +300,21 @@ class Partty(App):
         z += "0" if z.endswith(".") else ""
         line = f"yaw {c.yaw:g}  pitch {c.pitch:g}  zoom {z}x  {self.style}"
         text = Text(line)
+        if self.has_colors() and self.style == "ascii":
+            text.append("    has colours: /style color")
         if self.message:
             first, _, rest = self.message.partition("\n")
-            text.append("    " + first, "bold")
+            text.append("    " + first, Style(bold=True, color=ACCENT if self.error else None))
             if rest:
                 text.append("\n" + rest)
         self.query_one("#status", Static).update(text)
 
-    def say(self, message: str) -> None:
-        self.message = message
+    def say(self, message: str, error: bool = False) -> None:
+        self.message, self.error = message, error
         self.update_status()
+
+    def has_colors(self) -> bool:
+        return self.model is not None and self.model.colors is not None and not self.no_color
 
     # ---- camera ----------------------------------------------------------
     def flat(self) -> bool:
@@ -384,7 +392,7 @@ class Partty(App):
             return
         files = supported_files(self.current.parent)
         if not files:
-            self.say("no supported files in this folder")
+            self.say("no supported files in this folder", error=True)
             return
         names = [p.name for p in files]
         if self.current.name in names:
@@ -402,7 +410,7 @@ class Partty(App):
         if path.is_dir():
             files = supported_files(path)
             if not files:
-                self.say(f"{path}: no {', '.join(EXTENSIONS)} files in this folder")
+                self.say(f"{path}: no {', '.join(EXTENSIONS)} files in this folder", error=True)
                 return
             path = files[0]
         self.current = path
@@ -418,7 +426,7 @@ class Partty(App):
             if model.tris is not None:
                 pts = model.tris.reshape(-1, 3)
                 bbox = (pts.min(axis=0), pts.max(axis=0)) if len(pts) else None
-                scene = render.Scene(model.tris)
+                scene = render.Scene(model.tris, model.colors)
             elif model.image is None:
                 raise LoadError(f"{path.name}: nothing to show in this file.")
         except LoadError as e:
@@ -430,27 +438,28 @@ class Partty(App):
 
     def _failed(self, gen: int, message: str) -> None:
         if gen == self.generation:
-            self.say(message)
+            self.say(message, error=True)
 
     def _loaded(self, gen: int, model, scene, bbox) -> None:
         if gen != self.generation:
             return  # a newer file was opened meanwhile
         self.model, self.scene, self.bbox = model, scene, bbox
-        self.message = model.note
+        self.message, self.error = model.note, False
         self.query_one("#header", Static).update(self.header_text())
         self.request_render()
 
-    def header_text(self) -> str:
+    def header_text(self) -> Text:
         m = self.model
         if m is None:
-            return "no file"
+            return Text("no file")
+        name = Text(m.path.name, Style(color=ACCENT, bold=True))
         if m.tris is None:
-            return f"{m.path.name}    flat preview"
+            return name + "    flat preview"
         size = "empty"
         if self.bbox is not None:
             d = self.bbox[1] - self.bbox[0]
             size = f"{d[0]:.1f} x {d[1]:.1f} x {d[2]:.1f} mm"
-        return f"{m.path.name}    {size}    {len(m.tris):,} tris"
+        return name + f"    {size}    {len(m.tris):,} tris"
 
     # ---- prompt ----------------------------------------------------------
     def on_input_submitted(self, event: Input.Submitted) -> None:
@@ -470,7 +479,7 @@ class Partty(App):
         if cmd not in COMMANDS + ("/exit", "/q"):
             # Not a command: a pasted or typed path. "/word" alone is a typo'd command.
             if re.fullmatch(r"/\w*", text) and not Path(text).exists():
-                self.say(f"unknown command {text}, try /help")
+                self.say(f"unknown command {text}, try /help", error=True)
             else:
                 self.open_text(text)
             return

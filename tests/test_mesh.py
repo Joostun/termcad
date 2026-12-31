@@ -319,3 +319,52 @@ def test_3mf_encrypted_and_huge_numbers_give_load_error(tmp_path):
     p = write_3mf(tmp_path / "big.3mf", {"3D/3dmodel.model": model(body)})
     with pytest.raises(LoadError):
         load(p)
+
+
+# ---------------------------------------------------------------- colours
+
+MAT = "http://schemas.microsoft.com/3dmanufacturing/material/2015/02"
+
+
+def colour_model(body):
+    return model(body).replace("<model ", f'<model xmlns:m="{MAT}" ', 1)
+
+
+def test_3mf_basematerials_object_colour(tmp_path):
+    body = ('<resources><basematerials id="5"><base name="a" displaycolor="#FF0000"/>'
+            '<base name="b" displaycolor="#00FF00FF"/></basematerials>'
+            f'<object id="1" type="model" pid="5" pindex="1">{mesh()}</object></resources>'
+            '<build><item objectid="1"/></build>')
+    m = threemf.load(write_3mf(tmp_path / "c.3mf", {"3D/3dmodel.model": colour_model(body)}))
+    assert m.colors.dtype == np.uint8 and m.colors.shape == (len(m.tris), 3)
+    assert (m.colors == (0, 255, 0)).all()
+
+
+def test_3mf_colorgroup_per_triangle_and_uncoloured_grey(tmp_path):
+    tris = np.array(TRI.tolist() * 3, float).reshape(-1, 3, 3)
+    v = tris.reshape(-1, 3)
+    vs = "".join(f'<vertex x="{x}" y="{y}" z="{z}"/>' for x, y, z in v)
+    ts = ('<triangle v1="0" v2="1" v3="2" pid="7" p1="1"/>'
+          '<triangle v1="3" v2="4" v3="5" pid="7" p1="0"/>'
+          '<triangle v1="6" v2="7" v3="8"/>')
+    body = (f'<resources><m:colorgroup id="7"><m:color color="#0000FF"/><m:color color="#FFFF00"/></m:colorgroup>'
+            f'<object id="1" type="model"><mesh><vertices>{vs}</vertices><triangles>{ts}</triangles></mesh></object>'
+            '</resources><build><item objectid="1"/></build>')
+    m = threemf.load(write_3mf(tmp_path / "g.3mf", {"3D/3dmodel.model": colour_model(body)}))
+    assert m.colors.tolist() == [[255, 255, 0], [0, 0, 255], [200, 200, 200]]
+
+
+def test_3mf_several_bodies_get_distinct_colours_single_body_none(tmp_path):
+    body = (f'<resources><object id="1" type="model">{mesh()}</object>'
+            f'<object id="2" type="model">{mesh()}</object></resources>'
+            '<build><item objectid="1"/><item objectid="2"/></build>')
+    m = threemf.load(write_3mf(tmp_path / "two.3mf", {"3D/3dmodel.model": model(body)}))
+    assert len({tuple(c) for c in m.colors}) == 2
+    body = f'<resources><object id="1" type="model">{mesh()}</object></resources><build><item objectid="1"/></build>'
+    assert threemf.load(write_3mf(tmp_path / "one.3mf", {"3D/3dmodel.model": model(body)})).colors is None
+
+
+def test_stl_has_no_colours(tmp_path):
+    p = tmp_path / "a.stl"
+    write_binary_stl(p, TRI)
+    assert stl.load(p).colors is None

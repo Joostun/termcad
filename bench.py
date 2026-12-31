@@ -42,7 +42,8 @@ def main():
     ok = True
     for name, tris in meshes:
         t = time.perf_counter()
-        scene = Scene(tris)
+        colors = (np.arange(len(tris))[:, None] * [37, 91, 53] % 256).astype(np.uint8)  # coloured, so color/blocks pay for it
+        scene = Scene(tris, colors)
         build = (time.perf_counter() - t) * 1000
         print(f"{name}: {len(tris):,} input -> {scene.n:,} drawn, Scene build {build:.0f} ms")
         for style in STYLES:

@@ -10,10 +10,12 @@ import numpy as np
 
 from .types import Camera, Frame
 
-STYLES = ("ascii", "code", "blocks")
+STYLES = ("ascii", "color", "code", "blocks")
 RAMP = np.array(list(".,-~:;=!*#$@"))
 MAX_TRIS = 150_000
 AMBIENT = 0.25
+MIN_LUM = 110.0        # darkest base colour; with TINT_FLOOR shading keeps colours above ~70
+TINT_FLOOR = 0.6      # colour styles scale by TINT_FLOOR + (1 - TINT_FLOOR) * shade
 # Light fixed to the camera, in view space (x right, y away from viewer, z up): upper left, toward viewer.
 LIGHT = np.array([-0.5, -0.6, 0.8]) / np.linalg.norm([-0.5, -0.6, 0.8])
 BLOCK_RGB = np.array([205, 215, 235], float)            # light grey with a cool tint
@@ -26,21 +28,26 @@ PALETTE = {                                             # syntax colours for "co
 class Scene:
     """Triangles centred on the bbox centre, scaled into the unit bounding sphere, with unit face normals."""
 
-    def __init__(self, tris):
+    def __init__(self, tris, colors=None):
         v = np.asarray(tris, dtype=np.float64).reshape(-1, 3, 3)
-        v = v[np.isfinite(v).all(axis=(1, 2))]
+        c = None if colors is None else np.asarray(colors, np.uint8).reshape(-1, 3)
+        ok = np.isfinite(v).all(axis=(1, 2))
+        v = v[ok]
+        c = None if c is None else c[ok]
         if len(v):
             lo, hi = v.reshape(-1, 3).min(0), v.reshape(-1, 3).max(0)
             centre = (lo + hi) / 2
             radius = np.sqrt(((v.reshape(-1, 3) - centre) ** 2).sum(1).max())
             v = (v - centre) / (radius if radius > 0 else 1.0)
         if len(v) > MAX_TRIS:
-            v = _decimate(v, MAX_TRIS)
+            v, sel = _decimate(v, MAX_TRIS)
+            c = None if c is None else c[sel]
         n = np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0])
         length = np.linalg.norm(n, axis=1)
         good = length > 1e-12
         self.v = np.ascontiguousarray(v[good])
         self.normals = n[good] / length[good, None]
+        self.colors = None if c is None else _readable(c[good])  # (n, 3) float, never near black
         self.n = len(self.v)
 
 
@@ -77,6 +84,7 @@ def _decimate(v, target):
             hi = mid
     h = hi if hi is not None else h
     _, key, keep = snap(h)
+    sel = np.flatnonzero(keep)
     key = key[keep]
     _, first = np.unique(np.sort(key, axis=1), axis=0, return_index=True)
     first.sort()
@@ -87,7 +95,14 @@ def _decimate(v, target):
     src = v[keep][first].reshape(-1, 3)
     count = np.bincount(inv, minlength=len(cells))
     mean = np.stack([np.bincount(inv, src[:, i], len(cells)) for i in range(3)], 1) / count[:, None]
-    return mean[inv].reshape(-1, 3, 3)
+    return mean[inv].reshape(-1, 3, 3), sel[first]
+
+
+def _readable(rgb):
+    """Lift dark colours with grey so that, after shading, no colour falls near black."""
+    rgb = rgb.astype(np.float64)
+    lum = rgb @ np.array([0.299, 0.587, 0.114])
+    return np.clip(rgb + np.maximum(MIN_LUM - lum, 0)[:, None], 0, 255)
 
 
 def _rotation(yaw, pitch):
@@ -116,8 +131,9 @@ def _mx(a):
 def _raster(scene, cam, w, h, aspect):
     """Return (h, w) brightness, NaN where empty. `aspect` = pixel height / pixel width."""
     shade = np.full(h * w, np.nan)
+    tri_of = np.full(h * w, -1, np.int64)
     if scene.n == 0:
-        return shade.reshape(h, w)
+        return shade.reshape(h, w), tri_of.reshape(h, w)
     r = _rotation(cam.yaw, cam.pitch)
     p = (scene.v.reshape(-1, 3) @ r.T).reshape(-1, 3, 3)   # view space
     s = cam.zoom * min(w, h * aspect) / 2                 # unit sphere diameter fits the view at zoom 1
@@ -132,7 +148,7 @@ def _raster(scene, cam, w, h, aspect):
     keep = (r1 >= r0) & (_mx(x) > 0) & (_mn(x) < w)
     idx = np.flatnonzero(keep)
     if len(idx) == 0:
-        return shade.reshape(h, w)
+        return shade.reshape(h, w), tri_of.reshape(h, w)
     x, y, d, r0, r1 = x[idx], y[idx], d[idx], r0[idx], r1[idx]
 
     # Edges with endpoints ordered by y, so a shared edge is computed bit-identically by both triangles.
@@ -181,7 +197,8 @@ def _raster(scene, cam, w, h, aspect):
     nrm = scene.normals[win] @ r.T
     nrm[nrm[:, 1] > 0] *= -1                              # face the viewer (bad winding is common)
     shade[hit] = AMBIENT + (1 - AMBIENT) * np.maximum(nrm @ LIGHT, 0)
-    return shade.reshape(h, w)
+    tri_of[hit] = win
+    return shade.reshape(h, w), tri_of.reshape(h, w)
 
 
 def _sample_image(img, cam, w, h, aspect):
@@ -217,12 +234,16 @@ def _source():
     return chars[keep], rgb
 
 
-def _style(shade, style, rows, cols):
+def _style(shade, style, rows, cols, base=None):
+    """`base`: (h, w, 3) float colour per pixel from the triangles' colours, or None for uncoloured parts."""
     filled = ~np.isnan(shade)
     lum = np.where(filled, shade, 0.0)
-    if style == "ascii":
+    if style in ("ascii", "color"):
         chars = np.where(filled, RAMP[np.clip(np.rint(lum * (len(RAMP) - 1)), 0, len(RAMP) - 1).astype(int)], " ")
-        return Frame(chars.astype("<U1"))
+        if style == "ascii" or base is None:
+            return Frame(chars.astype("<U1"))
+        fg = base * (TINT_FLOOR + (1 - TINT_FLOOR) * lum)[..., None]
+        return Frame(chars.astype("<U1"), fg=np.rint(fg).astype(np.uint8))
     if style == "code":
         src, rgb = _source()
         k = (np.cumsum(filled.ravel()) - 1) % len(src)  # k-th filled cell gets the k-th character
@@ -230,7 +251,10 @@ def _style(shade, style, rows, cols):
         fg = (rgb[k] * lum.ravel()[:, None]).reshape(rows, cols, 3)
         return Frame(chars.astype("<U1"), fg=np.rint(fg).astype(np.uint8))
     top, bot = filled[0::2], filled[1::2]
-    rgb = np.rint(lum[..., None] * BLOCK_RGB).astype(np.uint8)
+    if base is None:
+        rgb = np.rint(lum[..., None] * BLOCK_RGB).astype(np.uint8)
+    else:
+        rgb = np.rint(base * (TINT_FLOOR + (1 - TINT_FLOOR) * lum)[..., None]).astype(np.uint8)
     ctop, cbot = rgb[0::2], rgb[1::2]
     chars = np.where(top, "▀", np.where(bot, "▄", " ")).astype("<U1")
     fg = np.where(top[..., None], ctop, cbot)
@@ -244,10 +268,14 @@ def draw(scene_or_image, camera: Camera, cols: int, rows: int, style: str = "asc
         raise ValueError(f"unknown style {style!r}; choose one of {', '.join(STYLES)}")
     cols, rows = max(int(cols), 0), max(int(rows), 0)
     h, aspect = (2 * rows, 1.0) if style == "blocks" else (rows, 2.0)
+    base = None
     if cols == 0 or rows == 0:
         shade = np.full((h, cols), np.nan)
     elif isinstance(scene_or_image, Scene):
-        shade = _raster(scene_or_image, camera, cols, h, aspect)
+        shade, tri_of = _raster(scene_or_image, camera, cols, h, aspect)
+        colors = scene_or_image.colors
+        if colors is not None and style in ("color", "blocks"):
+            base = colors[np.maximum(tri_of, 0)]
     else:
         shade = _sample_image(scene_or_image, camera, cols, h, aspect)
-    return _style(shade, style, rows, cols)
+    return _style(shade, style, rows, cols, base)

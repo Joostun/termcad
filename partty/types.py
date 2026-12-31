@@ -13,6 +13,7 @@ class Model:
     tris: np.ndarray | None = None    # (n, 3, 3) float64, millimetres
     image: np.ndarray | None = None   # (h, w) brightness 0..1, NaN = empty
     note: str = ""                    # shown in the status line
+    colors: np.ndarray | None = None  # (n, 3) uint8, one per triangle, aligned with tris
 
 
 class LoadError(Exception):
