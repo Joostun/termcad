@@ -1,7 +1,7 @@
 """Shared contract between loaders, renderer and interface."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +14,23 @@ class Model:
     image: np.ndarray | None = None   # (h, w) brightness 0..1, NaN = empty
     note: str = ""                    # shown in the status line
     colors: np.ndarray | None = None  # (n, 3) uint8, one per triangle, aligned with tris
+    tree: list[Node] | None = None    # SolidWorks feature / component tree, top level
+    warnings: list[str] = field(default_factory=list)   # e.g. "12 small parts drawn as boxes"
+
+
+@dataclass
+class Node:
+    """One row of the SolidWorks tree: a component (assembly) or a feature (part)."""
+    name: str
+    kind: str = "feature"             # "component" | "feature" | "sketch" | "folder"
+    type: str = ""                    # SolidWorks type name, e.g. "Extrusion", "Fillet", "ProfileFeature"
+    suppressed: bool = False
+    hidden: bool = False
+    approx: bool = False              # drawn as a bounding box, not real geometry
+    count: int = 1                    # repeats grouped into one row ("M6 bolt x24")
+    tris: tuple[int, int] | None = None   # [start, stop) range of this node's triangles in Model.tris
+    details: dict = field(default_factory=dict)  # shown when selected, e.g. {"file": ..., "bbox mm": ...}
+    children: list[Node] = field(default_factory=list)
 
 
 class LoadError(Exception):
