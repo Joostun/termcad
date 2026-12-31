@@ -93,3 +93,10 @@ def test_claude_worktrees_are_ignored():
     if r.returncode == 128:
         pytest.skip("not a git checkout")
     assert r.returncode == 0
+
+
+def test_clean_removes_bidi_controls():
+    """Review round 1: U+202E etc. make a name display misleadingly (e.g. 'evil<RLO>lts.exe')."""
+    bidi = "؜‎‏‪‫‬‭‮⁦⁧⁨⁩"
+    assert clean(f"e{bidi}ltsPWN5.stl") == "eltsPWN5.stl"
+    assert clean("שלום abc") == "שלום abc"      # right-to-left text itself is kept
