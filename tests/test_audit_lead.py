@@ -100,3 +100,33 @@ def test_clean_removes_bidi_controls():
     bidi = "؜‎‏‪‫‬‭‮⁦⁧⁨⁩"
     assert clean(f"e{bidi}ltsPWN5.stl") == "eltsPWN5.stl"
     assert clean("שלום abc") == "שלום abc"      # right-to-left text itself is kept
+
+
+def test_limit_remaps_tree_ranges(monkeypatch):
+    """Review round 1: when limit_input drops triangles, Model.tree ranges must still select each
+    component's own triangles (and nothing past the end)."""
+    import numpy as np
+    from pathlib import Path
+    from termcad import render, sandbox
+    from termcad.types import Model, Node
+    rng = np.random.default_rng(1)
+    parts, nodes, start = [], [], 0
+    for k, n in enumerate((3000, 1000, 2000)):             # three blobs far apart on x
+        t = rng.normal(size=(n, 3, 3)) * 0.3
+        t[:, :, 0] += 10 * k
+        parts.append(t)
+        nodes.append(Node(f"c{k}", kind="component", tris=(start, start + n)))
+        start += n
+    nodes.append(Node("folder", kind="folder", children=[Node("inner", kind="component", tris=(3000, 4000))]))
+    m = Model(path=Path("a.stl"), tris=np.concatenate(parts), tree=nodes)
+    monkeypatch.setattr(render, "INPUT_MAX_TRIS", 2500)
+    m = sandbox._limit(m)
+    n = len(m.tris)
+    assert n <= 2500 and m.warnings
+    for k, node in enumerate(nodes[:3]):
+        a, b = node.tris
+        assert 0 <= a < b <= n
+        x = m.tris[a:b, :, 0].mean(axis=1)
+        assert np.all(np.abs(x - 10 * k) < 5), f"range of c{k} selects other components' triangles"
+    assert nodes[0].tris[0] == 0 and nodes[2].tris[1] == n
+    assert nodes[3].children[0].tris == nodes[1].tris

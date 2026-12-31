@@ -59,20 +59,21 @@ def _tris(n):
 
 
 def limited(path):
-    """5,000 triangles; a stand-in render.limit_input (as lane B defines it) keeps the first 100."""
+    """5,000 triangles; a stand-in render.limit_input_src (as lane B defines it) keeps the first 100."""
     from termcad import render
 
     def stand_in(tris, colors):
         if len(tris) <= 100:
-            return tris, colors, None
-        return tris[:100], None if colors is None else colors[:100], "kept 100 of 5,000 triangles"
-    render.limit_input = stand_in
+            return tris, colors, None, None
+        return (tris[:100], None if colors is None else colors[:100], "kept 100 of 5,000 triangles",
+                np.arange(100))
+    render.limit_input_src = stand_in
     return Model(path, tris=_tris(5000), colors=np.full((5000, 3), 7, np.uint8), warnings=["w0"])
 
 
 def _no_limit():
     from termcad import render
-    render.limit_input = lambda tris, colors: (tris, colors, None)
+    render.limit_input_src = lambda tris, colors: (tris, colors, None, None)
 
 
 def unlimited(path):

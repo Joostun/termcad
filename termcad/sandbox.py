@@ -38,11 +38,11 @@ Results: arrays (tris, colors, image) are written by the child to .npy files in 
 folder and read back by the parent, so a 10-million-float array costs one file write and one read;
 everything else (note, tree, warnings) is a small pickle in the same folder, which is always removed.
 The memory limit covers the child only, so the parent bounds what it takes back: the child passes tris
-and colors through render.limit_input (at most render.INPUT_MAX_TRIS triangles, its warning appended to
+and colors through render.limit_input_src (at most render.INPUT_MAX_TRIS triangles, its warning appended to
 Model.warnings), and the parent reads each .npy header before loading it and refuses (LoadError) a tris
 array with more than INPUT_MAX_TRIS triangles or not (n, 3, 3) float, colours that aren't (n, 3) uint8
 matching tris, an image that isn't 2-D float or has more than IMAGE_MAX_PIXELS pixels, and a result
-pickle over RESULT_MAX_BYTES. The in-process small-STL path goes through render.limit_input too.
+pickle over RESULT_MAX_BYTES. The in-process small-STL path goes through render.limit_input_src too; tree ranges are remapped onto the kept triangles.
 A child that exits without writing its result (or with a non-zero code) is reported as a crash.
 
 load(path, cancel=None, **opts) is the entry point for the app (opts such as convert_big=True reach the
@@ -135,14 +135,31 @@ def _max_tris() -> int:
 
 
 def _limit(model):
-    """Pass the model's triangles through render.limit_input (if render has it), keeping its warning."""
+    """Pass the model's triangles through render.limit_input_src (if render has it), keeping its warning
+    and remapping the tree's triangle ranges onto the kept triangles."""
     from termcad import render
-    limit_input = getattr(render, "limit_input", None)
-    if limit_input is not None and getattr(model, "tris", None) is not None:
-        model.tris, model.colors, warning = limit_input(model.tris, model.colors)
+    limit_src = getattr(render, "limit_input_src", None)
+    if limit_src is not None and getattr(model, "tris", None) is not None:
+        model.tris, model.colors, warning, src = limit_src(model.tris, model.colors)
+        if src is not None:
+            _remap_tree(getattr(model, "tree", None), np.asarray(src))
         if warning:
             model.warnings = list(model.warnings or []) + [warning]
     return model
+
+
+def _remap_tree(nodes, src) -> None:
+    """Map every Node.tris (start, stop) range of input triangles onto the kept ones (src: sorted input
+    indices of the triangles limit_input kept, in input order). A range with nothing kept loses it."""
+    stack = list(nodes or [])
+    while stack:
+        node = stack.pop()
+        stack.extend(getattr(node, "children", None) or [])
+        r = getattr(node, "tris", None)
+        if r is None:
+            continue
+        a, b = (int(i) for i in np.searchsorted(src, r))
+        node.tris = (a, b) if b > a else None
 
 
 def _resolve(target: str):

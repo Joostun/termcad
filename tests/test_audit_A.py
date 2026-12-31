@@ -370,8 +370,9 @@ def test_small_stl_in_process_is_limited_too(tmp_path, monkeypatch):
     from termcad import render
     from tests.test_mesh import write_binary_stl
     p = write_binary_stl(tmp_path / "s.stl", np.tile(TRI, (50, 1, 1)))
-    monkeypatch.setattr(render, "limit_input",
-                        lambda t, c: (t[:10], None if c is None else c[:10], "kept 10"), raising=False)
+    monkeypatch.setattr(render, "limit_input_src",
+                        lambda t, c: (t[:10], None if c is None else c[:10], "kept 10", np.arange(10)),
+                        raising=False)
     m = sandbox.load(p)
     assert len(m.tris) == 10 and m.warnings[-1] == "kept 10"
 
