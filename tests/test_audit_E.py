@@ -372,3 +372,45 @@ async def test_one_folder_read_per_keystroke_in_the_prompt(fr, tmp_path, monkeyp
             await pilot.press(ch)
         await pilot.pause()
         assert len(calls) == 1
+
+
+async def test_quit_does_not_wait_for_a_scene_build(monkeypatch):
+    r = FakeRender()
+    building = threading.Event()
+
+    def slow_scene(tris, colors=None):            # building a Scene cannot be cancelled
+        building.set()
+        time.sleep(3)
+        return SimpleNamespace(n=len(tris))
+
+    r.Scene = slow_scene
+    monkeypatch.setattr(app_mod, "render", r)
+    monkeypatch.setattr(app_mod, "load", fake_load)
+    app = Termcad("part.stl")
+    async with app.run_test(size=(100, 30)) as pilot:
+        assert building.wait(5)
+        t0 = time.monotonic()
+        await pilot.press("q")
+    assert time.monotonic() - t0 < 1.0
+    t = app._load_thread
+    assert t.daemon and t.is_alive()              # left behind: the process exits without it
+
+
+async def test_a_crash_during_a_load_cancels_it(monkeypatch):
+    seen = {}
+
+    def slow_load(path, cancel=None, **opts):
+        seen["cancel"] = cancel
+        cancel.wait(10)
+        raise LoadError("Load cancelled.")
+
+    monkeypatch.setattr(app_mod, "render", FakeRender())
+    monkeypatch.setattr(app_mod, "load", slow_load)
+    app = Termcad("slow.3mf")
+    with pytest.raises(ZeroDivisionError):
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            assert "cancel" in seen
+            app.call_later(lambda: 1 / 0)
+            await pilot.pause(0.5)
+    assert seen["cancel"].is_set()

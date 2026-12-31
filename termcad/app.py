@@ -32,7 +32,7 @@ import numpy as np
 from rich.segment import Segment
 from rich.style import Style
 from rich.text import Text
-from textual import events, work
+from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.message import Message
@@ -105,6 +105,7 @@ COL_W = 30  # width of the left column in the two-column panel
 # half as far as a row: the same hand movement turns the same amount either way.
 DRAG_YAW = 1.5
 DRAG_PITCH = 3.0
+LOAD_JOIN = 0.1   # seconds run() waits, on the way out, for a cancelled load to finish
 SETTLE = 0.2      # seconds after the last move input: the one full-detail frame
 ARROW_STEP = 5    # degrees per arrow tap
 BIG_STEP = 45     # shift+arrow
@@ -434,7 +435,8 @@ class View(Widget, can_focus=True):
     def on_resize(self, event: events.Resize) -> None:
         if self.app.tree_pref is None:      # the panel opens / closes by itself with the terminal width
             self.app.update_tree_panel()
-        self.app.refit()
+        if (event.size.width, event.size.height) != self.app._drawn_size:
+            self.app.refit()                # not when a frame was already drawn at this size
 
     def on_key(self, event: events.Key) -> None:
         focused = self.screen.focused
@@ -534,11 +536,26 @@ class Termcad(App):
         self._drawn_fast = False   # the last frame used the simplified mesh: one full frame is owed
         self._settle_timer = None
         self._detail_fn = self._detail_ok = None
+        self._drawn_size = None    # (cols, rows) of the last frame drawn
 
     def exit(self, *args, **kwargs) -> None:
-        """q, /quit and Ctrl+C: stop a running load first, so the process need not wait for it."""
+        """q, /quit and Ctrl+C: stop a running load first, so its loader child is stopped too."""
         self.cancel_load(quiet=True)
         super().exit(*args, **kwargs)
+
+    async def _shutdown(self) -> None:
+        # Every way out, a crash included, stops a running load.
+        self.cancel_load(quiet=True)
+        await super()._shutdown()
+
+    def run(self, *args, **kwargs):
+        try:
+            return super().run(*args, **kwargs)
+        finally:
+            self.cancel_load(quiet=True)
+            t = getattr(self, "_load_thread", None)
+            if t is not None:
+                t.join(LOAD_JOIN)   # a moment for a cancelled load to stop its child; never longer
 
     def compose(self) -> ComposeResult:
         header = Static("no file", id="header")
@@ -589,6 +606,7 @@ class Termcad(App):
             if self.pivot is not None and self.scene is not None:
                 self.camera.pan_x, self.camera.pan_y = render.pan_to(self.pivot, self.camera, cols, rows)
             self._drawn_highlight = self.highlight()
+            self._drawn_size = (cols, rows)
             fast = self._takes_detail() and not self._full_next
             self._full_next = False
             extra = {"detail": "fast" if fast else "full"} if self._takes_detail() else {}
@@ -967,7 +985,11 @@ class Termcad(App):
         self.generation += 1
         self._cancel = threading.Event()
         self.say(f"loading {path.name} …  (Esc cancels)")
-        self._load(path, self.generation, self._cancel, convert_big)
+        # A daemon thread, not a Textual worker: those run in asyncio's default executor, which is joined
+        # at exit, so quitting would wait for a Scene build that cannot be cancelled.
+        self._load_thread = threading.Thread(target=self._load, name="termcad-load", daemon=True,
+                                             args=(path, self.generation, self._cancel, convert_big))
+        self._load_thread.start()
 
     def cancel_load(self, quiet: bool = False) -> bool:
         """Stop the running load, if any; the part on screen stays. Returns True if one was running."""
@@ -980,7 +1002,6 @@ class Termcad(App):
             self.say("Load cancelled.")
         return True
 
-    @work(thread=True, group="load")
     def _load(self, path: Path, gen: int, cancel: threading.Event, convert_big: bool = False) -> None:
         try:
             model = load(path, cancel=cancel, convert_big=True) if convert_big else load(path, cancel=cancel)

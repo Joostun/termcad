@@ -72,6 +72,9 @@ def fr(monkeypatch):
 
 async def settle(app, pilot):
     await app.workers.wait_for_complete()
+    t = getattr(app, "_load_thread", None)              # loads run in their own thread
+    while t is not None and t.is_alive():
+        await asyncio.sleep(0.005)
     await pilot.pause()
     await pilot.pause()
 
