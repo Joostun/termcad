@@ -75,6 +75,7 @@ DESC = Style(color="grey70")                    # descriptions: softer, still ea
 HEAD = Style(bold=True, color=ACCENT)
 HINTS = [("←↑↓→", "turn"), ("+/-", "zoom"), ("m", "style"), ("c", "color")]  # dropped from the right when narrow
 GAP = "   "
+DENSE = "too dense to draw fully"   # status notice while the renderer sets Frame.partial
 
 # Help panel: (key, description) rows per group; a key of None is a plain line.
 HELP_GROUPS = {
@@ -493,6 +494,7 @@ class Termcad(App):
         self.hidden = None         # ranges of Model.tris the user hid in the tree (h), or None
         self.confirm = None        # (path, count) while asking whether to convert a big assembly
         self._drawn_highlight = None
+        self.partial = False       # the last frame was too dense to draw fully (Frame.partial)
 
     def exit(self, *args, **kwargs) -> None:
         """q, /quit and Ctrl+C: stop a running load first, so the process need not wait for it."""
@@ -548,8 +550,10 @@ class Termcad(App):
                                     mode=self.color_mode, solid=self.solid,
                                     highlight=self._drawn_highlight, hidden=self.hidden)
                 view.strips = frame_to_strips(frame)
+                self.partial = bool(getattr(frame, "partial", False))
             except Exception as e:  # a renderer bug must not crash the viewer
                 self.message, self.error = f"draw failed: {e}", True
+                self.partial = False
         view.refresh()
         self.update_status()
 
@@ -568,14 +572,23 @@ class Termcad(App):
         help_hint = Text.assemble(("?", KEY), (" help", DESC))
         room = width - len(right) - len(GAP)
         left = Text()
+        # Priority for the room on the left: an error, then the "too dense" notice, then other messages.
+        dense = Text(DENSE, Style(color=ACCENT)) if self.partial else None
+        dense_w = len(dense) + len(GAP) if dense is not None else 0
         if self.message:
             first = clean(self.message.partition("\n")[0])   # file names and loader text: no escapes
             msg = Text(first, Style(bold=True, color=ACCENT) if self.error else DESC)
-            msg.truncate(max(room - len(help_hint) - len(GAP), 0), overflow="ellipsis")
+            msg_room = room - len(help_hint) - len(GAP)
+            if not self.error:
+                msg_room -= dense_w
+            msg.truncate(max(msg_room, 0), overflow="ellipsis")
             if len(msg):
                 left.append_text(msg)
                 left.append(GAP)
-        else:
+        if dense is not None and len(left) + dense_w + len(help_hint) <= room:
+            left.append_text(dense)
+            left.append(GAP)
+        if not self.message:
             hints = HINTS + ([("t", "tree")] if self.has_tree() else [])
             for key, desc in hints:
                 pair = Text.assemble((key, KEY), (" " + desc, DESC), GAP)

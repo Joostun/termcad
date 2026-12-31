@@ -138,3 +138,43 @@ def test_tree_labels_and_details_are_clean():
         assert not CONTROL.search(it.label())
         assert not CONTROL.search(details_text(it).plain.replace("\n", ""))
     assert items[1].label().endswith(" x2")
+
+
+# ---- 2: "too dense to draw fully" while Frame.partial is set -----------------------------------
+DENSE = "too dense to draw fully"
+
+
+class PartialRender(FakeRender):
+    def __init__(self):
+        super().__init__()
+        self.partial = False
+
+    def draw(self, *a, **kw):
+        frame = super().draw(*a, **kw)
+        frame.partial = self.partial
+        return frame
+
+
+async def test_too_dense_notice_follows_frame_partial(monkeypatch):
+    r = PartialRender()
+    monkeypatch.setattr(app_mod, "render", r)
+    monkeypatch.setattr(app_mod, "load", fake_load)
+    app = Termcad("part.stl")
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(app, pilot)
+        assert DENSE not in status(app)
+        r.partial = True
+        await pilot.press("right")
+        await pilot.pause()
+        assert DENSE in status(app)
+        app.say("bad.stl: file is damaged", error=True)                  # an error is never hidden by it
+        await pilot.pause()
+        assert "file is damaged" in status(app) and DENSE in status(app)
+        app.say("x" * 300, error=True)                                    # no room: the error wins
+        await pilot.pause()
+        assert "xxxx" in status(app) and DENSE not in status(app)
+        app.say("")
+        r.partial = False
+        await pilot.press("left")
+        await pilot.pause()
+        assert DENSE not in status(app)
