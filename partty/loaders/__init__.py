@@ -1,1 +1,35 @@
-"""Pick a loader by file extension. Wired up by the lead after merge."""
+"""Pick a loader by file extension."""
+from __future__ import annotations
+
+import zipfile
+import zlib
+from pathlib import Path
+
+from partty.types import LoadError, Model
+
+EXTENSIONS = (".stl", ".3mf", ".sldprt", ".sldasm")
+
+
+def load(path) -> Model:
+    path = Path(path).expanduser()
+    ext = path.suffix.lower()
+    if ext not in EXTENSIONS:
+        raise LoadError(f"{path.name}: unsupported file type. partty opens {', '.join(EXTENSIONS)}.")
+    if not path.is_file():
+        raise LoadError(f"{path}: no such file.")
+    try:
+        if ext == ".stl":
+            from partty.loaders.stl import load as _load
+        elif ext == ".3mf":
+            from partty.loaders.threemf import load as _load
+        else:
+            from partty.loaders.solidworks import load as _load
+        return _load(path)
+    except LoadError:
+        raise
+    except MemoryError:
+        raise LoadError(f"{path.name}: too large to load into memory.") from None
+    except OSError as e:
+        raise LoadError(f"{path.name}: cannot read file ({e.strerror or e}).") from None
+    except (ValueError, KeyError, IndexError, zipfile.BadZipFile, zlib.error) as e:
+        raise LoadError(f"{path.name}: file is damaged or not a valid {ext[1:].upper()} file ({e}).") from None
