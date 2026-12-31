@@ -279,3 +279,13 @@ def test_windows_falls_back_to_preview_with_reason(fake_com, monkeypatch, tmp_pa
     monkeypatch.setattr(sw, "_export_stl", lambda src, out: (_ for _ in ()).throw(RuntimeError("no licence")))
     m = sw.load(p)
     assert m.image is not None and "no licence" in m.note
+
+
+def test_huge_preview_canvas_is_shrunk(tmp_path):
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("L", (6000, 6000), 255).save(buf, "PNG")  # compresses to a few KB
+    p = tmp_path / "bomb.sldprt"
+    p.write_bytes(record(buf.getvalue()))
+    with pytest.raises(LoadError):                      # all background: no preview, but no 4 GB array either
+        sw.load(p)

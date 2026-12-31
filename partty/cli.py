@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -44,24 +45,25 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--size", help="COLSxROWS (default: terminal size)")
     a = p.parse_args(argv)
 
+    from partty import render
+    if a.style not in render.STYLES:
+        p.error(f"--style must be one of {', '.join(render.STYLES)}")
     if not a.print:
         from partty.app import Partty
-        Partty(a.path).run()
+        Partty(a.path, a.style, a.view).run()
         return 0
 
     if not a.path:
         p.error("--print needs a file")
     try:
-        from partty import render
         from partty.loaders import load
 
-        if a.style not in render.STYLES:
-            p.error(f"--style must be one of {', '.join(render.STYLES)}")
         if a.size:
             try:
                 cols, rows = (int(v) for v in a.size.lower().split("x"))
-                assert cols > 0 and rows > 0
-            except (ValueError, AssertionError):
+            except ValueError:
+                cols = rows = 0
+            if cols <= 0 or rows <= 0:
                 p.error("--size must look like 100x40")
         else:
             ts = shutil.get_terminal_size((100, 42))
@@ -85,7 +87,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if model.note:
         print(model.note, file=sys.stderr)
-    print(ansi(frame, plain=not sys.stdout.isatty()))
+    try:
+        print(ansi(frame, plain=not sys.stdout.isatty()))
+        sys.stdout.flush()
+    except BrokenPipeError:  # e.g. piped into `head`
+        sys.stdout = open(os.devnull, "w")
     return 0
 
 

@@ -224,3 +224,19 @@ def test_blocks_half_blocks():
     lower = f.chars == "▄"
     assert (f.bg[lower] == 0).all() and (f.fg[lower] > 0).any()
     assert (f.fg[f.chars == " "] == 0).all() and (f.bg[f.chars == " "] == 0).all()
+
+
+def test_decimation_keeps_shading_smooth():
+    t = torus(600, 300)                                   # 360k triangles, decimated to ~150k
+    full_scene = Scene(t[:0])
+    import partty.render as r
+    keep, r.MAX_TRIS = r.MAX_TRIS, 10**9
+    try:
+        full = Scene(t)
+    finally:
+        r.MAX_TRIS = keep
+    dec = Scene(t)
+    assert dec.n < full.n and full_scene.n == 0
+    a, b = levels(full, Camera(), 120, 60), levels(dec, Camera(), 120, 60)
+    both = (a >= 0) & (b >= 0)
+    assert np.mean(np.abs(a - b)[both] > 2) < 0.02       # >2 ramp steps off on under 2% of pixels

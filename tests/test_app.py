@@ -240,3 +240,13 @@ def test_cli_print(tmp_path, capsys):
     assert main([str(bad), "--print", "--size", "40x20"]) == 1
     err = capsys.readouterr().err
     assert "partty:" in err and "Traceback" not in err
+
+
+def test_cli_passes_style_and_view_to_app(monkeypatch):
+    from partty import cli
+    seen = {}
+    monkeypatch.setattr(app_mod.Partty, "run", lambda self: seen.update(style=self.style, cam=self.camera))
+    assert cli.main(["x.stl", "--style", "blocks", "--view", "top"]) == 0
+    assert seen["style"] == "blocks" and (seen["cam"].yaw, seen["cam"].pitch) == (0, 90)
+    with pytest.raises(SystemExit):
+        cli.main(["x.stl", "--style", "nope"])

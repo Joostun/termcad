@@ -243,11 +243,12 @@ class Partty(App):
     """
     BINDINGS = [Binding("ctrl+c", "quit", "Quit", show=False, priority=True)]
 
-    def __init__(self, path: str | Path | None = None) -> None:
+    def __init__(self, path: str | Path | None = None, style: str | None = None, view: str = "iso") -> None:
         super().__init__(ansi_color=True)
         self.start_path = path
-        self.camera = Camera()
-        self.style = render.STYLES[0]
+        yaw, pitch = VIEWS[view]
+        self.camera = Camera(yaw=yaw, pitch=pitch)
+        self.style = style or render.STYLES[0]
         self.model = None
         self.scene = None
         self.bbox = None

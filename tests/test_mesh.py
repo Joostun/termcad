@@ -295,3 +295,27 @@ def test_real_samples(path):
     assert m.tris.ndim == 3 and m.tris.shape[1:] == (3, 3) and len(m.tris) > 0
     assert np.isfinite(m.tris).all()
     print(f"{path.name}: {len(m.tris)} tris in {time.perf_counter() - t:.2f}s")
+
+
+def test_3mf_component_explosion_refused_quickly(tmp_path):
+    # Each object uses the next one twice: 2**24 triangles from a few KB. Must fail fast, not expand.
+    objs = [f'<object id="1" type="model">{mesh()}</object>']
+    for i in range(2, 26):
+        objs.append(f'<object id="{i}" type="model"><components><component objectid="{i-1}"/>'
+                    f'<component objectid="{i-1}"/></components></object>')
+    body = f'<resources>{"".join(objs)}</resources><build><item objectid="25"/></build>'
+    p = write_3mf(tmp_path / "dag.3mf", {"3D/3dmodel.model": model(body)})
+    t = time.perf_counter()
+    with pytest.raises(LoadError, match="too many triangles"):
+        threemf.load(p)
+    assert time.perf_counter() - t < 2
+
+
+def test_3mf_encrypted_and_huge_numbers_give_load_error(tmp_path):
+    from partty.loaders import load
+    body = ('<resources><object id="1" type="model"><mesh><vertices><vertex x="0" y="0" z="0"/></vertices>'
+            '<triangles><triangle v1="99999999999999999999" v2="0" v3="0"/></triangles></mesh></object>'
+            '</resources><build><item objectid="1"/></build>')
+    p = write_3mf(tmp_path / "big.3mf", {"3D/3dmodel.model": model(body)})
+    with pytest.raises(LoadError):
+        load(p)

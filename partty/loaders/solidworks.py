@@ -69,13 +69,14 @@ def _record_previews(data: bytes):
         if pos + 26 <= len(data):
             name_len, extra_len = struct.unpack_from("<HH", data, pos + 22)
             start = pos + 26 + name_len + extra_len
-            try:
-                out = zlib.decompressobj(-15).decompress(memoryview(data)[start:], MAX_PREVIEW)
+            try:  # inflate a few bytes first, so false matches and non-image records cost almost nothing
+                d = zlib.decompressobj(-15)
+                head = d.decompress(memoryview(data)[start:], 64)
+                at = head.find(PNG_SIG)
+                if at >= 0:
+                    yield head[at:] + d.decompress(d.unconsumed_tail, MAX_PREVIEW)
             except zlib.error:
-                out = b""
-            at = out.find(PNG_SIG)
-            if at >= 0:
-                yield out[at:]
+                pass
         pos = data.find(RECORD_SIG, pos + 1)
 
 
@@ -121,7 +122,12 @@ def _decode(blob: bytes) -> np.ndarray | None:
     from PIL import Image
     try:
         with Image.open(io.BytesIO(blob)) as im:
-            rgba = np.asarray(im.convert("RGBA"), dtype=np.float64) / 255
+            if im.width * im.height > 64_000_000:   # a few bytes of PNG can claim a huge canvas
+                return None
+            im.draft("RGB", (1024, 1024))
+            im = im.convert("RGBA")
+            im.thumbnail((1024, 1024))
+            rgba = np.asarray(im, dtype=np.float32) / 255
     except Exception:   # Pillow raises many types on bad data
         return None
     return _to_brightness(rgba)

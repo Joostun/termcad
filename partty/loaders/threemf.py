@@ -17,6 +17,8 @@ import numpy as np
 
 from partty.types import LoadError, Model
 
+MAX_TRIS = 10_000_000  # after expanding components; guards against tiny files that multiply out
+
 CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
 PROD = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
 UNITS = {"micron": 0.001, "millimeter": 1.0, "centimeter": 10.0,
@@ -59,6 +61,20 @@ def _load(path: Path, zf: zipfile.ZipFile) -> Model:
         return parts[real]
 
     out: list[np.ndarray] = []
+    counts: dict = {}
+
+    def count(pt: _Part, oid: str, stack: tuple) -> int:
+        """Triangles an object expands to, memoised, so a tiny file that multiplies out is refused cheaply."""
+        key = (pt.name, oid)
+        if key in stack:
+            raise LoadError(f"{name}: component cycle at object {oid} in {pt.name}.")
+        if key not in counts:
+            obj = pt.objects.get(oid)
+            if obj is None:
+                raise LoadError(f"{name}: reference to missing object {oid} in {pt.name}.")
+            own = len(obj["t"]) if obj["t"] is not None else 0
+            counts[key] = own + sum(count(part(p, pt.name), c, stack + (key,)) for p, c, _ in obj["comps"])
+        return counts[key]
 
     def emit(pt: _Part, oid: str, m: np.ndarray, stack: tuple) -> None:
         key = (pt.name, oid)
@@ -83,6 +99,9 @@ def _load(path: Path, zf: zipfile.ZipFile) -> Model:
         used = {c[1] for o in rootpart.objects.values() for c in o["comps"] if not c[0]}
         items = [(None, oid, np.eye(4)) for oid in rootpart.objects if oid not in used]
         note = "no build items; showing all objects"
+    total = sum(count(part(ipath, rootpart.name), oid, ()) for ipath, oid, _ in items)
+    if total > MAX_TRIS:
+        raise LoadError(f"{name}: too many triangles ({total:,}; partty opens up to {MAX_TRIS:,}).")
     for ipath, oid, m in items:
         emit(part(ipath, rootpart.name), oid, m, ())
 
@@ -101,8 +120,9 @@ def _main_model(zf: zipfile.ZipFile, files: dict[str, str], name: str) -> str:
                 target = el.get("Target")
                 if el.get("Type", "").endswith("/3dmodel") and target:
                     t = posixpath.normpath(target.lstrip("/"))
-                    if t.lower() in files:
-                        return files[t.lower()]
+                    for k in (t.lower(), unquote(t).lower()):
+                        if k in files:
+                            return files[k]
         except ET.ParseError:
             pass  # fall back below
     models = sorted((n for n in zf.namelist() if n.lower().endswith(".model")),

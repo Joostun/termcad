@@ -15,6 +15,8 @@ def load(path) -> Model:
     ext = path.suffix.lower()
     if ext not in EXTENSIONS:
         raise LoadError(f"{path.name}: unsupported file type. partty opens {', '.join(EXTENSIONS)}.")
+    if path.is_dir():
+        raise LoadError(f"{path.name}: is a folder, not a file.")
     if not path.is_file():
         raise LoadError(f"{path}: no such file.")
     try:
@@ -31,5 +33,13 @@ def load(path) -> Model:
         raise LoadError(f"{path.name}: too large to load into memory.") from None
     except OSError as e:
         raise LoadError(f"{path.name}: cannot read file ({e.strerror or e}).") from None
-    except (ValueError, KeyError, IndexError, zipfile.BadZipFile, zlib.error) as e:
+    except RecursionError:
+        raise LoadError(f"{path.name}: structure is nested too deeply to open.") from None
+    except RuntimeError as e:  # zipfile raises this for encrypted entries
+        if "encrypted" in str(e):
+            raise LoadError(f"{path.name}: file is password-protected.") from None
+        raise LoadError(f"{path.name}: file is damaged or not a valid {ext[1:].upper()} file ({e}).") from None
+    except NotImplementedError as e:  # e.g. an unsupported zip compression method
+        raise LoadError(f"{path.name}: uses a feature partty can't read ({e}).") from None
+    except (ValueError, KeyError, IndexError, OverflowError, EOFError, zipfile.BadZipFile, zlib.error) as e:
         raise LoadError(f"{path.name}: file is damaged or not a valid {ext[1:].upper()} file ({e}).") from None

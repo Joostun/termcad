@@ -76,11 +76,18 @@ def _decimate(v, target):
         else:
             hi = mid
     h = hi if hi is not None else h
-    k, key, keep = snap(h)
-    k, key = k[keep], key[keep]
+    _, key, keep = snap(h)
+    key = key[keep]
     _, first = np.unique(np.sort(key, axis=1), axis=0, return_index=True)
     first.sort()
-    return (k[first] - (int(2 / h) + 2) + 0.5) * h
+    key = key[first]
+    # Each surviving vertex moves to the mean of the original vertices in its cell, not the cell centre,
+    # so curved surfaces stay smooth instead of turning into staircase facets.
+    cells, inv = np.unique(key.ravel(), return_inverse=True)
+    src = v[keep][first].reshape(-1, 3)
+    count = np.bincount(inv, minlength=len(cells))
+    mean = np.stack([np.bincount(inv, src[:, i], len(cells)) for i in range(3)], 1) / count[:, None]
+    return mean[inv].reshape(-1, 3, 3)
 
 
 def _rotation(yaw, pitch):
