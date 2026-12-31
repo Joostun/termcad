@@ -210,12 +210,45 @@ def parse_path(text: str) -> Path | None:
     return Path(s).expanduser() if s else None
 
 
-def supported_files(folder: Path) -> list[Path]:
+MAX_ENTRIES = 20_000   # entries read from one folder for completion and [ ] browsing
+_listing: dict[str, tuple[int, list[tuple[str, bool, bool]]]] = {}   # folder -> (mtime, entries)
+
+
+def folder_entries(folder: Path) -> list[tuple[str, bool, bool]]:
+    """(name, is folder, is a supported file) for up to MAX_ENTRIES entries, sorted by lower-case name. Kept until
+    the folder's modification time changes, so typing in /open reads a big folder once, not per key."""
     try:
-        files = [p for p in folder.iterdir() if p.suffix.lower() in EXTENSIONS and p.is_file()]
+        key = os.path.abspath(folder)
+        mtime = os.stat(key).st_mtime_ns
+    except (OSError, ValueError):
+        return []
+    hit = _listing.get(key)
+    if hit is not None and hit[0] == mtime:
+        return hit[1]
+    out = []
+    try:
+        with os.scandir(key) as it:
+            for e in it:
+                if len(out) >= MAX_ENTRIES:
+                    break
+                try:
+                    is_dir = e.is_dir()
+                    ok = (not is_dir and os.path.splitext(e.name)[1].lower() in EXTENSIONS
+                          and e.is_file())
+                except OSError:
+                    continue
+                out.append((e.name, is_dir, ok))
     except OSError:
         return []
-    return sorted(files, key=lambda p: p.name.lower())
+    out.sort(key=lambda x: x[0].lower())
+    if len(_listing) >= 16:
+        _listing.pop(next(iter(_listing)))
+    _listing[key] = (mtime, out)
+    return out
+
+
+def supported_files(folder: Path) -> list[Path]:
+    return [folder / name for name, _, ok in folder_entries(folder) if ok]
 
 
 def frame_to_strips(frame) -> list[Strip]:
@@ -287,16 +320,11 @@ def path_matches(arg: str) -> tuple[str, str, list[str]]:
     cut = max(arg.rfind("/"), arg.rfind("\\") if os.name == "nt" else -1) + 1
     head, tail = arg[:cut], arg[cut:]
     folder = Path(os.path.expanduser(head)) if head else Path(".")
-    try:
-        entries = sorted(folder.iterdir(), key=lambda p: p.name.lower())
-    except OSError:
-        return head, tail, []
     hidden = tail.startswith(".")
     names = [
-        p.name + ("/" if p.is_dir() else "")
-        for p in entries
-        if p.name.startswith(tail) and (hidden or not p.name.startswith("."))
-        and (p.is_dir() or p.suffix.lower() in EXTENSIONS)
+        name + ("/" if is_dir else "")
+        for name, is_dir, ok in folder_entries(folder)
+        if (is_dir or ok) and name.startswith(tail) and (hidden or not name.startswith("."))
     ]
     return head, tail, names
 

@@ -322,3 +322,53 @@ def test_details_list_only_a_few_copies_each_short():
     big = Node("n", details={f"k{i}" + "K" * 5000: "V" * 100_000 for i in range(500)})
     text = details_text(group([big], 0, None)[0]).plain
     assert len(text) < 40 * 800 and "and 460 more details" in text
+
+
+def test_folder_listing_is_read_once_per_change_and_capped(tmp_path, monkeypatch):
+    import os
+    for i in range(30):
+        (tmp_path / f"p{i:02d}.stl").write_bytes(b"")
+    (tmp_path / "sub").mkdir()
+    calls = []
+    real = os.scandir
+
+    def counting(p):
+        calls.append(p)
+        return real(p)
+
+    monkeypatch.setattr(app_mod.os, "scandir", counting)
+    app_mod._listing.clear()
+    head, tail, names = app_mod.path_matches(f"{tmp_path}/p1")
+    assert names == [f"p1{i}.stl" for i in range(10)]
+    app_mod.path_matches(f"{tmp_path}/p")
+    assert len(app_mod.supported_files(tmp_path)) == 30
+    assert app_mod.complete_path(f"{tmp_path}/s", "/open ") == f"/open {tmp_path}/sub/"
+    assert len(calls) == 1                                    # one read of the folder for all of them
+    (tmp_path / "p99.stl").write_bytes(b"")
+    os.utime(tmp_path, ns=(1, 10**18))                        # the folder changed
+    assert "p99.stl" in app_mod.path_matches(f"{tmp_path}/p9")[2]
+    assert len(calls) == 2
+    monkeypatch.setattr(app_mod, "MAX_ENTRIES", 10)
+    app_mod._listing.clear()
+    assert len(app_mod.supported_files(tmp_path)) <= 10       # a huge folder is read only so far
+
+
+async def test_one_folder_read_per_keystroke_in_the_prompt(fr, tmp_path, monkeypatch):
+    import os
+    for i in range(5):
+        (tmp_path / f"p{i}.stl").write_bytes(b"")
+    calls = []
+    real = os.scandir
+    monkeypatch.setattr(app_mod.os, "scandir", lambda p: calls.append(p) or real(p))
+    app_mod._listing.clear()
+    app = Termcad()
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.press("slash")
+        prompt = app.query_one("Prompt")
+        prompt.value = f"/open {tmp_path}/"
+        await pilot.pause()
+        await pilot.pause()
+        for ch in "p":
+            await pilot.press(ch)
+        await pilot.pause()
+        assert len(calls) == 1
