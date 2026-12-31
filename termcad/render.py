@@ -17,6 +17,15 @@ ranges or masks of Model.tris indices; Scene.src maps each drawn triangle back t
 (through dropped, non-finite and decimated triangles), so a selection survives everything Scene does.
 Hidden triangles are culled before raster; highlighted cells are re-tinted HIGHLIGHT_RGB on top of any
 style and colour mode, still shaded by the same characters.
+
+Detail: a Scene keeps two meshes, scene.full (every triangle, up to FULL_MAX_TRIS) and scene.fast
+(decimated to about MAX_TRIS; the same object for smaller parts). draw(..., detail="fast") is for every
+frame while the view moves (under 33 ms at 120x40 for a 1M-triangle part); detail="full" is for the one
+frame drawn when input stops, or a still picture. Selections map through each mesh's own src.
+
+Bounded work: every frame rasterises in pieces of at most CHUNK_PIXELS pixels, nearest triangles first
+when it needs more than one, and stops after FRAME_PIXELS pixels / FRAME_ROWS rows with Frame.partial
+set, so thousands of stacked full-view sheets or huge triangles zoomed far in cannot exhaust memory.
 """
 from __future__ import annotations
 
@@ -34,7 +43,16 @@ STYLES = ("hd", "ascii", "code", "blocks")
 COLOR_MODES = ("off", "file", "direction", "solid")
 DEFAULT_SOLID = (255, 136, 0)
 RAMP = np.array(list(".,-~:;=!*#$@"))
-MAX_TRIS = 400_000
+MAX_TRIS = 400_000         # the moving ("fast") mesh is decimated to about this many triangles
+FULL_MAX_TRIS = 2_000_000  # the "full" mesh too, above this (bounds Scene memory, ~250 B per triangle)
+DETAILS = ("fast", "full")
+# Raster work bounds: memory per piece and work per frame stay fixed however much the triangles cover
+# (thousands of stacked sheets, a few huge triangles zoomed far in). A frame that hits FRAME_* keeps the
+# nearest triangles and sets Frame.partial.
+CHUNK_PIXELS = 1 << 22     # pixels (~4M) expanded at once
+CHUNK_ROWS = 1 << 20       # triangle rows expanded at once
+FRAME_PIXELS = 1 << 24     # pixels per frame (~16M; 1M-triangle parts at 400x100 use well under 1M)
+FRAME_ROWS = 1 << 23       # rows per frame
 CELL_ASPECT = 2.0      # terminal cell height / width
 SUB_X, SUB_Y = 2, 4    # pixels per cell; pixel aspect = CELL_ASPECT * SUB_X / SUB_Y = 1
 AMBIENT = 0.25
@@ -75,41 +93,32 @@ HD_DENSITY = (0.12, 0.80)   # dot density for the darkest / brightest shade; edg
 HIGHLIGHT_RGB = np.array([217, 119, 87], float)   # the accent colour (#d97757) for the selected component
 
 
-class Scene:
-    """Triangles centred on the bbox centre, scaled into the unit bounding sphere, with unit face normals
-    and per-corner normals (smoothed across gentle bends, the face normal across creases).
+class Mesh:
+    """One drawable version of a Scene's triangles: corners in the unit bounding sphere, unit face
+    normals and per-corner normals (smoothed across gentle bends, the face normal across creases).
 
     src[i] is the index in the input `tris` of drawn triangle i (after decimation: of the original
     triangle it was kept from), so ranges of Model.tris map onto drawn triangles (see select)."""
 
-    def __init__(self, tris, colors=None):
-        v = np.asarray(tris, dtype=np.float64).reshape(-1, 3, 3)
-        c = None if colors is None else np.asarray(colors, np.uint8).reshape(-1, 3)
-        self.n_src = len(v)
-        ok = np.isfinite(v).all(axis=(1, 2))
-        v = v[ok]
-        c = None if c is None else c[ok]
-        src = np.flatnonzero(ok)
-        if len(v):
-            lo, hi = v.reshape(-1, 3).min(0), v.reshape(-1, 3).max(0)
-            centre = (lo + hi) / 2
-            radius = np.sqrt(((v.reshape(-1, 3) - centre) ** 2).sum(1).max())
-            v = (v - centre) / (radius if radius > 0 else 1.0)
-        if len(v) > MAX_TRIS:
-            v, sel = _decimate(v, MAX_TRIS)
-            c = None if c is None else c[sel]
-            src = src[sel]
+    def __init__(self, v, c, src, n_src):
         n = np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0])
         length = np.linalg.norm(n, axis=1)
         good = length > 1e-12
-        self.v = np.ascontiguousarray(v[good])
+        v = v[good]
+        self.n_src = n_src
         self.normals = n[good] / length[good, None]
+        del n
         self.colors = None if c is None else _readable(c[good])  # (n, 3) float, never near black
-        self.n = len(self.v)
-        self.xyz = np.ascontiguousarray(self.v.transpose(2, 0, 1))   # (3, n, 3): x, y, z of each corner
-        self.corner_normals, self.points = _corner_normals(self.v, self.normals, length[good])
+        self.n = len(v)
+        self.corner_normals, self.points = _corner_normals(v, self.normals, length[good])
+        self.xyz = np.ascontiguousarray(v.transpose(2, 0, 1))   # (3, n, 3): x, y, z of each corner
         self.src = src[good]
         self._masks = {}                                  # "hidden"/"highlight" -> (selection, mask)
+
+    @property
+    def v(self):
+        """(n, 3, 3) corners (a view of xyz; the corners are stored once)."""
+        return self.xyz.transpose(1, 2, 0)
 
     def select(self, sel, slot=None):
         """Boolean mask over drawn triangles for a selection of input triangles: a (start, stop) range,
@@ -142,6 +151,65 @@ class Scene:
         return mask
 
 
+class Scene:
+    """Triangles centred on the bbox centre and scaled into the unit bounding sphere, kept at two levels
+    of detail (each a Mesh, with its own src map back to the input):
+
+      scene.full  every finite, non-degenerate input triangle (decimated only above FULL_MAX_TRIS)
+      scene.fast  decimated to about MAX_TRIS for drawing while the view moves; the same object as
+                  scene.full when the input has at most MAX_TRIS triangles
+
+    draw(..., detail="fast" | "full") picks one; scene.mesh(detail) returns it. The attributes n, v,
+    normals, colors, xyz, corner_normals, points, src and select() of the Scene itself are those of
+    scene.fast (what draw draws by default). fit_zoom and focus measure scene.full."""
+
+    def __init__(self, tris, colors=None):
+        v = np.asarray(tris, dtype=np.float64).reshape(-1, 3, 3)
+        c = None if colors is None else np.asarray(colors, np.uint8).reshape(-1, 3)
+        self.n_src = len(v)
+        ok = np.isfinite(v).all(axis=(1, 2))
+        v = v[ok]
+        c = None if c is None else c[ok]
+        src = np.flatnonzero(ok)
+        if len(v):
+            lo, hi = v.reshape(-1, 3).min(0), v.reshape(-1, 3).max(0)
+            centre = (lo + hi) / 2
+            radius = np.sqrt(((v.reshape(-1, 3) - centre) ** 2).sum(1).max())
+            v -= centre
+            v /= radius if radius > 0 else 1.0
+        self.fast = None
+        if len(v) > MAX_TRIS:                             # the moving mesh, decimated as it always was
+            fv, sel = _decimate(v, MAX_TRIS)
+            self.fast = Mesh(fv, None if c is None else c[sel], src[sel], self.n_src)
+            del fv
+        if len(v) > FULL_MAX_TRIS:
+            v, sel = _decimate(v, FULL_MAX_TRIS)
+            c = None if c is None else c[sel]
+            src = src[sel]
+        self.full = Mesh(v, c, src, self.n_src)
+        if self.fast is None:
+            self.fast = self.full
+
+    def mesh(self, detail="fast"):
+        """The Mesh drawn at this level of detail (one of DETAILS)."""
+        if detail not in DETAILS:
+            raise ValueError(f"unknown detail {detail!r}; choose one of {', '.join(DETAILS)}")
+        return self.full if detail == "full" else self.fast
+
+    n = property(lambda self: self.fast.n)
+    v = property(lambda self: self.fast.v)
+    normals = property(lambda self: self.fast.normals)
+    colors = property(lambda self: self.fast.colors)
+    xyz = property(lambda self: self.fast.xyz)
+    corner_normals = property(lambda self: self.fast.corner_normals)
+    points = property(lambda self: self.fast.points)
+    src = property(lambda self: self.fast.src)
+
+    def select(self, sel, slot=None, detail="fast"):
+        """Mesh.select on the mesh of this detail."""
+        return self.mesh(detail).select(sel, slot)
+
+
 def _frozen(sel):
     """A copy of a range selection that later edits to the caller's list cannot change."""
     if len(sel) == 2 and np.isscalar(sel[0]):
@@ -168,35 +236,60 @@ def _corner_normals(v, fn, weight):
     flat = v.reshape(-1, 3) + 0.0                         # + 0.0 turns -0.0 into 0.0 before hashing
     bits = np.ascontiguousarray(flat).view(np.uint64)
     key = _mix(_mix(_mix(bits[:, 0]) + bits[:, 1]) + bits[:, 2])   # 64-bit hash; collisions ~n^2/2^65
-    _, first, vid = np.unique(key, return_index=True, return_inverse=True)
-    fc = np.repeat(fn, 3, axis=0)                         # face normal per corner
-    w = np.repeat(weight, 3)
-    cn = fc.copy()
-    # Pair every corner with every corner at the same vertex (sorted by vertex, so a vertex's corners are
-    # contiguous) and sum the area-weighted normals of the faces that bend less than SMOOTH_COS from it,
-    # turned to its side. Vertices with very many faces (big fans) keep face normals; chunks bound memory.
-    order = np.argsort(vid, kind="stable")
+    del bits
+    # Corners sorted by vertex (stable, so a vertex's corners stay in index order and are contiguous);
+    # vid = vertex of each corner, first = its first corner (what np.unique would give, in one sort).
+    order = np.argsort(key, kind="stable")
+    sk = key[order]
+    del key
+    head = np.empty(len(sk), bool)
+    head[0] = True
+    np.not_equal(sk[1:], sk[:-1], out=head[1:])
+    del sk
+    points = flat[order[head]]
+    nc = len(flat)
+    del flat
+    vid = np.empty(nc, np.int64)
+    vid[order] = np.cumsum(head) - 1
+    del head
+    # Pair every corner with every corner at the same vertex and sum the area-weighted normals of the
+    # faces that bend less than SMOOTH_COS from it, turned to its side. Vertices with very many faces
+    # (big fans) keep face normals; pieces bound memory (a corner's pairs never straddle two pieces, so
+    # the sums do not depend on the piece size). Face-level arrays: corner c belongs to face c // 3.
+    fx, fy, fz = (np.ascontiguousarray(fn[:, a]) for a in range(3))
     deg = np.bincount(vid)
     start = np.cumsum(deg) - deg
     cdeg = deg[vid[order]]
     cstart = start[vid[order]]
+    del vid, deg, start
+    face = order // 3
     ok = np.flatnonzero((cdeg > 1) & (cdeg <= 96))
-    acc = np.zeros_like(fc)
-    bounds = np.searchsorted(np.cumsum(cdeg[ok]), np.arange(1, 1 + (cdeg[ok].sum() >> 21)) << 21)
+    acc = np.zeros((nc, 3))
+    bounds = np.searchsorted(np.cumsum(cdeg[ok]), np.arange(1, 1 + (cdeg[ok].sum() >> 19)) << 19)
     for part in np.split(ok, bounds):
         if len(part) == 0:
             continue
         own, k = _expand(cdeg[part])
-        i, j = order[part[own]], order[cstart[part[own]] + k]
-        dot = (fc[i] * fc[j]).sum(1)
+        mine = part[own]
+        i, fi, fj = order[mine], face[mine], face[cstart[mine] + k]
+        del own, k, mine
+        dot = fx[fi] * fx[fj]
+        dot += fy[fi] * fy[fj]
+        dot += fz[fi] * fz[fj]
         use = np.abs(dot) >= SMOOTH_COS
-        contrib = fc[j[use]] * (np.sign(dot[use]) * w[j[use]])[:, None]
-        for axis in range(3):
-            acc[:, axis] += np.bincount(i[use], contrib[:, axis], len(fc))
+        i, fj = i[use], fj[use]
+        sw = np.sign(dot[use]) * weight[fj]
+        del dot, use, fi
+        for axis, f in enumerate((fx, fy, fz)):
+            acc[:, axis] += np.bincount(i, f[fj] * sw, nc)
+    del order, face, cdeg, cstart, ok
     length = np.linalg.norm(acc, axis=1)
     good = length > 1e-12
-    cn[good] = acc[good] / length[good, None]
-    return cn.reshape(-1, 3, 3), flat[first]
+    cn = acc                                              # in place: the smoothed normal, or else
+    cn[good] /= length[good, None]                        # the corner's face normal
+    flat_corners = np.flatnonzero(~good)
+    cn[flat_corners] = fn[flat_corners // 3]
+    return cn.reshape(-1, 3, 3), points
 
 
 def _decimate(v, target):
@@ -288,7 +381,7 @@ def fit_zoom(scene, camera: Camera, cols: int, rows: int, style: str = "hd") -> 
     if not isinstance(scene, Scene) or scene.n == 0 or int(cols) <= 0 or int(rows) <= 0:
         return 1.0
     w, h = int(cols) * SUB_X, int(rows) * SUB_Y
-    p = scene.points @ _rotation(camera.yaw, camera.pitch).T
+    p = scene.full.points @ _rotation(camera.yaw, camera.pitch).T
     ex, ez = np.abs(p[:, 0]).max(), np.abs(p[:, 2]).max()
     s1 = min(w, h) / 2
     fits = [FIT * half / (e * s1) for e, half in ((ex, w / 2), (ez, h / 2)) if e > 1e-9]
@@ -301,10 +394,10 @@ def focus(scene, camera: Camera, cols: int, rows: int, sel) -> tuple[float, np.n
     it to pan_to). None if nothing of the selection is drawn."""
     if not isinstance(scene, Scene) or int(cols) <= 0 or int(rows) <= 0:
         return None
-    mask = scene.select(sel)
+    mask = scene.select(sel, detail="full")
     if mask is None or not mask.any():
         return None
-    p = scene.v[mask].reshape(-1, 3)
+    p = scene.full.v[mask].reshape(-1, 3)
     centre = (p.min(0) + p.max(0)) / 2
     q = (p - centre) @ _rotation(camera.yaw, camera.pitch).T
     w, h = int(cols) * SUB_X, int(rows) * SUB_Y
@@ -358,13 +451,34 @@ class _Pixels:
         self.tri = np.full((h, w), -1, np.int64)
         self.depth = self.gx = self.gy = None
         self.scale = 1.0
-        self.facing = None                                # (n, 3) face normals turned toward the viewer
+        self.facing = None                                # (m, 3) face normals turned toward the viewer, of
+        self.slot = None                                  # the m triangles seen; (h, w) index into facing, -1 empty
         self.rgb = None                                   # (h, w, 3) direction tint, 0 where empty
+        self.partial = False                              # the frame's work budget was hit
+
+
+def _pieces(cum, step, limit):
+    """Split consecutive items, given their inclusive running total `cum`, into pieces [a, b) of total
+    size at most `step` (an item bigger than step gets a piece of its own), stopping before the running
+    total passes `limit`. Returns (pieces, whether items were left out)."""
+    pieces, a, base = [], 0, 0
+    while a < len(cum):
+        b = int(np.searchsorted(cum, min(base + step, limit), "right"))
+        if b <= a:
+            if cum[a] > limit:
+                break
+            b = a + 1
+        pieces.append((a, b))
+        base, a = int(cum[b - 1]), b
+    return pieces, a < len(cum)
 
 
 def _raster(scene, cam, w, h, direction=False, skip=None):
-    """Rasterise the scene onto an (h, w) grid of square pixels. direction=True also fills px.rgb with
-    the direction tint, interpolated per pixel like the shade. skip: mask of triangles not to draw."""
+    """Rasterise a Mesh (a Scene: its fast mesh) onto an (h, w) grid of square pixels. direction=True
+    also fills px.rgb with the direction tint, interpolated per pixel like the shade. skip: mask of
+    triangles not to draw. Work is bounded per frame (see FRAME_PIXELS); out.partial says it was hit."""
+    if isinstance(scene, Scene):
+        scene = scene.fast
     out = _Pixels(h, w)
     if scene.n == 0 or w == 0 or h == 0:
         return out
@@ -382,19 +496,21 @@ def _raster(scene, cam, w, h, direction=False, skip=None):
 
     x = view(r[0] * s, w / 2 + cam.pan_x * w)            # pixels, right
     y = view(-r[2] * s, h / 2 - cam.pan_y * h)           # pixels, down
-    d = view(-r[1], 0.0)                                  # bigger = nearer
 
-    # Rows whose centres lie in [ymin, ymax); cull triangles that hit no pixel centre or are off-screen.
-    ymin, ymax = _mn(y), _mx(y)
-    r0 = np.maximum(np.ceil(ymin - 0.5), 0).astype(np.int64)
-    r1 = np.minimum(np.ceil(ymax - 0.5) - 1, h - 1).astype(np.int64)
-    keep = (r1 >= r0) & (_mx(x) > 0) & (_mn(x) < w)
+    # Rows whose centres lie in [ymin, ymax); cull triangles whose bounding box holds no pixel centre on
+    # screen (they cover none, so nothing changes; most of a dense mesh's sub-pixel triangles go here).
+    r0 = np.maximum(np.ceil(_mn(y) - 0.5), 0).astype(np.int64)
+    r1 = np.minimum(np.ceil(_mx(y) - 0.5) - 1, h - 1).astype(np.int64)
+    keep = r1 >= r0
+    keep &= np.minimum(np.ceil(_mx(x) - 0.5) - 1, w - 1) >= np.maximum(np.ceil(_mn(x) - 0.5), 0)
     if skip is not None:
         keep &= ~skip
     idx = np.flatnonzero(keep)
     if len(idx) == 0:
         return out
-    x, y, d, r0, r1 = x[idx], y[idx], d[idx], r0[idx], r1[idx]
+    x, y, r0, r1 = x[idx], y[idx], r0[idx], r1[idx]
+    vx, vy, vz = vx[idx], vy[idx], vz[idx]
+    d = view(-r[1], 0.0)                                  # bigger = nearer
 
     # Corners sorted by y (three compare-swaps). Every edge is then evaluated from its upper endpoint,
     # so an edge shared by two triangles gives bit-identical x in both: no cracks, no double cover.
@@ -423,28 +539,60 @@ def _raster(scene, cam, w, h, direction=False, skip=None):
     det = np.where(det == 0, np.inf, det)
     c, gx, gy = _plane(x, y, d, det)                      # depth plane
 
-    # Expand triangles into rows (row centres in [ymin, ymax)), find the span [xl, xr) at the centre.
-    t, k = _expand(r1 - r0 + 1)
-    row = r0[t] + k
-    yc = row + 0.5
-    x_long = xa[t] + (yc - ya[t]) * s_long[t]
-    e = 2 * t + (yc >= yb[t])
-    x_short = ex[e] + (yc - ey[e]) * es[e]
-    c0 = np.maximum(np.ceil(np.minimum(x_long, x_short) - 0.5), 0).astype(np.int64)
-    c1 = np.minimum(np.ceil(np.maximum(x_long, x_short) - 0.5) - 1, w - 1).astype(np.int64)
-    n = np.maximum(c1 - c0 + 1, 0)
-
-    # Expand rows into pixels.
-    u, k = _expand(n)
-    tri, col = t[u], c0[u] + k
-    pix = row[u] * w + col
-    depth = c[tri] + gx[tri] * (col + 0.5) + gy[tri] * ((pix // w) + 0.5)
-
-    # Z-buffer: pack quantised depth (high bits) and local triangle index (low 32) into one int64 key.
-    # Depth is quantised to 2^-22 of the radius, so coplanar overlaps tie and the index decides, stably.
-    q = np.clip((depth + 1.0) * 2.0**22, 0, 2**31 - 1).astype(np.int64)
+    # Expand triangles into rows (row centres in [ymin, ymax)) and rows into pixels, in pieces of at most
+    # CHUNK_ROWS rows and CHUNK_PIXELS pixels, so memory stays bounded however much the triangles cover.
+    # The z-buffer keeps the max key, so the order of pieces never changes the picture; when more than
+    # one piece is needed the nearest triangles go first, and a frame stops after FRAME_ROWS rows or
+    # FRAME_PIXELS pixels (out.partial), keeping what is in front.
     zbuf = np.full(h * w, -1, np.int64)
-    np.maximum.at(zbuf, pix, (q << 32) | tri)
+    nrow = r1 - r0 + 1
+    order = None
+    if nrow.sum() > CHUNK_ROWS or (nrow * (np.minimum(_mx(x), w) - np.maximum(_mn(x), 0) + 1)).sum() > CHUNK_PIXELS:
+        order = np.argsort(-_mx(d), kind="stable")
+    pieces, out.partial = _pieces(np.cumsum(nrow if order is None else nrow[order]), CHUNK_ROWS, FRAME_ROWS)
+    pixels_left = FRAME_PIXELS
+    for a, b in pieces:
+        if pixels_left <= 0:
+            out.partial = True
+            break
+        sub = np.arange(a, b) if order is None else order[a:b]
+        # Rows of these triangles; the span [xl, xr) at each row's centre.
+        t, k = _expand(nrow[sub])
+        t = sub[t]
+        row = r0[t] + k
+        yc = row + 0.5
+        x_long = xa[t] + (yc - ya[t]) * s_long[t]
+        e = 2 * t + (yc >= yb[t])
+        x_short = ex[e] + (yc - ey[e]) * es[e]
+        c0 = np.maximum(np.ceil(np.minimum(x_long, x_short) - 0.5), 0).astype(np.int64)
+        c1 = np.minimum(np.ceil(np.maximum(x_long, x_short) - 0.5) - 1, w - 1).astype(np.int64)
+        n = np.maximum(c1 - c0 + 1, 0)
+        del k, yc, x_long, e, x_short, c1
+        cuts, cut = _pieces(np.cumsum(n), CHUNK_PIXELS, pixels_left)
+        out.partial |= cut
+        for pa, pb in cuts:
+            # Rows into pixels.
+            u, k = _expand(n[pa:pb])
+            u += pa
+            tri, col = t[u], c0[u] + k
+            del k
+            pix = row[u] * w + col
+            del u
+            depth = c[tri] + gx[tri] * (col + 0.5) + gy[tri] * ((pix // w) + 0.5)
+            del col
+            # Z-buffer: pack quantised depth (high bits) and local triangle index (low 32) into one int64
+            # key. Depth is quantised to 2^-22 of the radius, so coplanar overlaps tie and the index
+            # decides, stably.
+            q = np.clip((depth + 1.0) * 2.0**22, 0, 2**31 - 1).astype(np.int64)
+            del depth
+            q <<= 32
+            q |= tri
+            del tri
+            np.maximum.at(zbuf, pix, q)
+            pixels_left -= len(pix)
+            del pix, q
+        if cut:
+            break
     hit = np.flatnonzero(zbuf >= 0)
     lt = zbuf[hit] & 0xFFFFFFFF                           # local (kept) triangle per hit pixel
     hc, hr = hit % w + 0.5, hit // w + 0.5
@@ -481,8 +629,9 @@ def _raster(scene, cam, w, h, direction=False, skip=None):
     out.depth.ravel()[hit] = c[lt] + gx[lt] * hc + gy[lt] * hr
     out.gx.ravel()[hit], out.gy.ravel()[hit] = gx[lt], gy[lt]
     fn = scene.normals[g]
-    out.facing = np.zeros((scene.n, 3))
-    out.facing[g] = fn * np.where(fn @ toward < 0, -1.0, 1.0)[:, None]
+    out.facing = fn * np.where(fn @ toward < 0, -1.0, 1.0)[:, None]
+    out.slot = np.full((h, w), -1, np.int64)
+    out.slot.ravel()[hit] = inv
     return out
 
 
@@ -521,7 +670,7 @@ def _edges(px):
         da, db = px.depth[ia, ib], px.depth[ja, jb]
         ga, gb = grad[ia, ib], grad[ja, jb]
         jump = np.minimum(np.abs(db - da - ga), np.abs(da - db + gb)) > tol
-        bend = (px.facing[px.tri[ia, ib]] * px.facing[px.tri[ja, jb]]).sum(1) < CREASE_COS
+        bend = (px.facing[px.slot[ia, ib]] * px.facing[px.slot[ja, jb]]).sum(1) < CREASE_COS
         on = jump | bend
         near_a = da >= db
         edge[ia[on & near_a], ib[on & near_a]] = True
@@ -660,7 +809,8 @@ def _highlight(frame, px, on_px, style, rows, cols):
 
 
 def draw(scene_or_image, camera: Camera, cols: int, rows: int, style: str = "hd", axes: bool = False,
-         mode: str | None = None, solid=DEFAULT_SOLID, highlight=None, hidden=None) -> Frame:
+         mode: str | None = None, solid=DEFAULT_SOLID, highlight=None, hidden=None,
+         detail: str = "fast") -> Frame:
     """Render a Scene (or a 2-D brightness image, NaN = empty) into a cols x rows Frame.
 
     mode is one of COLOR_MODES; None means "file" when the scene has colours, else "off". "file" without
@@ -668,11 +818,19 @@ def draw(scene_or_image, camera: Camera, cols: int, rows: int, style: str = "hd"
     axes=True adds the X/Y/Z marker for a Scene in views of at least 40x14 (never for a flat image).
     hidden / highlight select input triangles (Model.tris indices, see Scene.select: a (start, stop)
     range, a list of ranges or a boolean mask): hidden ones are not drawn, highlighted ones are tinted
-    HIGHLIGHT_RGB in every style and mode. Both are ignored for a flat image."""
+    HIGHLIGHT_RGB in every style and mode. Both are ignored for a flat image.
+    detail (one of DETAILS) picks the Scene's mesh: "fast" (the default; decimated to about MAX_TRIS,
+    for every frame while the view moves) or "full" (every triangle up to FULL_MAX_TRIS, for the one
+    frame drawn once input stops, or a still picture). The two are identical below MAX_TRIS triangles.
+    Every frame's raster work is bounded (FRAME_PIXELS, FRAME_ROWS): when a frame hits the bound it
+    keeps the nearest triangles and comes back with Frame.partial = True."""
     if style not in STYLES:
         raise ValueError(f"unknown style {style!r}; choose one of {', '.join(STYLES)}")
+    if detail not in DETAILS:
+        raise ValueError(f"unknown detail {detail!r}; choose one of {', '.join(DETAILS)}")
     is_scene = isinstance(scene_or_image, Scene)
-    colors = scene_or_image.colors if is_scene else None
+    mesh = scene_or_image.mesh(detail) if is_scene else None
+    colors = mesh.colors if is_scene else None
     if mode is None:
         mode = "file" if colors is not None else "off"
     if mode not in COLOR_MODES:
@@ -682,13 +840,13 @@ def draw(scene_or_image, camera: Camera, cols: int, rows: int, style: str = "hd"
     edge = None
     hl = None
     if is_scene:
-        skip = scene_or_image.select(hidden, "hidden")
-        hl = scene_or_image.select(highlight, "highlight")
+        skip = mesh.select(hidden, "hidden")
+        hl = mesh.select(highlight, "highlight")
         if hl is not None and skip is not None:
             hl = hl & ~skip
         if hl is not None and not hl.any():
             hl = None
-        px = _raster(scene_or_image, camera, w, h, direction=mode == "direction", skip=skip)
+        px = _raster(mesh, camera, w, h, direction=mode == "direction", skip=skip)
         if style == "hd":
             edge = _edges(px)
     else:
@@ -709,4 +867,5 @@ def draw(scene_or_image, camera: Camera, cols: int, rows: int, style: str = "hd"
         frame = _highlight(frame, px, (px.tri >= 0) & hl[np.maximum(px.tri, 0)], style, rows, cols)
     if axes and is_scene and cols >= AXES_MIN[0] and rows >= AXES_MIN[1]:
         frame = draw_axes(frame, camera, style)
+    frame.partial = bool(getattr(px, "partial", False))
     return frame
