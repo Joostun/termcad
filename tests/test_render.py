@@ -415,3 +415,94 @@ def test_fit_zoom_edge_cases():
     for style in STYLES:
         assert render.fit_zoom(Scene(box()), Camera(), 80, 24, style) == pytest.approx(
             render.fit_zoom(Scene(box()), Camera(), 80, 24, "hd"))
+
+
+# ---------------------------------------------------------------- tree: hidden / highlight
+
+def two_boxes():
+    """Box A (triangles 0..12) on the left, box B (12..24) on the right, a dropped triangle in between."""
+    bad = [[[np.nan, 0, 0], [1, 0, 0], [0, 1, 0]]]
+    return np.concatenate([box((0, 0, 0), (1, 1, 1)), bad, box((2, 0, 0), (3, 1, 1))])
+
+
+def test_scene_src_maps_drawn_triangles_to_input_indices():
+    s = Scene(two_boxes())
+    assert s.n == 24 and list(s.src) == list(range(12)) + list(range(13, 25))
+    assert s.select((13, 25)).sum() == 12 and not s.select((13, 25))[:12].any()
+    assert s.select([(0, 1), (24, 25)]).sum() == 2
+    mask = np.zeros(25, bool)
+    mask[:12] = True
+    assert (s.select(mask) == (np.arange(24) < 12)).all()
+    t = torus(1000, 500)                                  # 1M triangles, decimated
+    d = Scene(t)
+    assert d.src.shape == (d.n,) and (np.diff(d.src) > 0).all() and d.src.max() < len(t)
+    near = np.abs(d.v - (t[d.src] - 0) / np.abs(t).max()).max()   # each kept triangle sits near its source
+    assert near < 0.05
+    half = len(t) // 2
+    m = d.select((0, half))
+    assert 0.4 < m.mean() < 0.6                                     # about half the drawn ones
+
+
+@pytest.mark.parametrize("style", STYLES)
+def test_hidden_triangles_are_not_drawn(style):
+    s = Scene(two_boxes())
+    cam = Camera(yaw=0, pitch=0)
+    full = draw(s, cam, 60, 20, style).chars != " "
+    a_hidden = draw(s, cam, 60, 20, style, hidden=(0, 12)).chars != " "
+    only_b = draw(Scene(box((2, 0, 0), (3, 1, 1)) * 1.0), cam, 60, 20, style)
+    assert a_hidden.sum() < full.sum() and not a_hidden[:, :28].any()     # box A (left) is gone
+    assert a_hidden[:, 32:].sum() == full[:, 32:].sum()                   # box B untouched
+    assert draw(s, cam, 60, 20, style, hidden=[(0, 12), (13, 25)]).chars.tolist() == \
+        np.full((20, 60), " ").tolist()
+    assert only_b.chars.shape == (20, 60)
+
+
+@pytest.mark.parametrize("style", STYLES)
+@pytest.mark.parametrize("mode", ["off", "direction", "solid"])
+def test_highlight_tints_only_its_cells_in_every_style_and_mode(style, mode):
+    s = Scene(two_boxes())
+    cam = Camera(yaw=0, pitch=30)                                      # front and top: two shades
+    plain = draw(s, cam, 60, 20, style, mode=mode)
+    hl = draw(s, cam, 60, 20, style, mode=mode, highlight=(13, 25))   # box B, on the right
+    assert (hl.chars == plain.chars).all()                             # shading characters untouched
+    fg = hl.fg
+    on = hl.chars != " "
+    pf = plain.fg if plain.fg is not None else np.full_like(fg, 255)
+    changed = (fg != pf).any(-1) & on
+    if style == "blocks":
+        changed |= (hl.bg != plain.bg).any(-1) & on
+    assert changed[:, 32:].sum() > 0.8 * on[:, 32:].sum()               # box B: accent
+    assert not changed[:, :28].any()                                  # box A: as before
+    rgb = fg[:, 32:][on[:, 32:]].astype(float)
+    accent = render.HIGHLIGHT_RGB / render.HIGHLIGHT_RGB.max()
+    tint = rgb / rgb.max(1, keepdims=True)
+    assert np.abs(tint - accent).max() < 0.05                         # the accent hue, shaded
+    assert rgb.min() > 60                                             # and readable
+    assert len(np.unique(rgb.sum(1))) > 1 or style == "blocks"        # still shaded, not flat
+
+
+def test_highlight_of_hidden_or_nothing_changes_nothing():
+    s = Scene(two_boxes())
+    cam = Camera()
+    plain = draw(s, cam, 60, 20, "hd")
+    for sel in (None, (100, 200), []):
+        f = draw(s, cam, 60, 20, "hd", highlight=sel)
+        assert (f.chars == plain.chars).all() and f.fg is None
+    f = draw(s, cam, 60, 20, "hd", highlight=(0, 12), hidden=(0, 12))
+    assert f.fg is None
+    img = draw(np.ones((4, 4)), cam, 20, 10, "hd", highlight=(0, 3), hidden=(0, 3))   # flat image: ignored
+    assert (img.chars != " ").any()
+
+
+def test_focus_and_pan_to_centre_a_component():
+    s = Scene(two_boxes())
+    cam = Camera(yaw=0, pitch=0)
+    zoom, centre = render.focus(s, cam, 60, 20, (13, 25))
+    assert zoom > render.fit_zoom(s, cam, 60, 20) and centre[0] > 0.3
+    cam.zoom = zoom
+    cam.pan_x, cam.pan_y = render.pan_to(centre, cam, 60, 20)
+    on = draw(s, cam, 60, 20, "ascii", hidden=(0, 12)).chars != " "
+    rows, cols = np.nonzero(on)
+    assert abs((cols.min() + cols.max()) / 2 - 29.5) <= 1 and abs((rows.min() + rows.max()) / 2 - 9.5) <= 1
+    assert rows.max() - rows.min() + 1 >= 0.85 * 20 or cols.max() - cols.min() + 1 >= 0.85 * 60   # fills the view
+    assert render.focus(s, cam, 60, 20, (100, 200)) is None

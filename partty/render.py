@@ -11,6 +11,12 @@ Colour is a separate choice from the style (COLOR_MODES): "off" (white; blocks g
 space, so it is fixed to the part: X red, Y green, Z blue like the axis marker, interpolated per pixel from
 the corner normals so curves blend smoothly) and "solid" (one colour). Colour only tints: the characters
 still carry the shading, and the tint never drops below a readable floor.
+
+Parts of the model can be hidden or highlighted (the tree panel): draw(hidden=..., highlight=...) take
+ranges or masks of Model.tris indices; Scene.src maps each drawn triangle back to its Model.tris index
+(through dropped, non-finite and decimated triangles), so a selection survives everything Scene does.
+Hidden triangles are culled before raster; highlighted cells are re-tinted HIGHLIGHT_RGB on top of any
+style and colour mode, still shaded by the same characters.
 """
 from __future__ import annotations
 
@@ -66,18 +72,24 @@ BRAILLE_BIT = np.array([[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]])
 BRAILLE = np.array([" "] + [chr(0x2800 + i) for i in range(1, 256)])   # no dots -> blank, never U+2800
 BLOCK_SUB = 1               # blocks: pixels per half block, each way (square pixels either way)
 HD_DENSITY = (0.12, 0.80)   # dot density for the darkest / brightest shade; edges are solid
+HIGHLIGHT_RGB = np.array([217, 119, 87], float)   # the accent colour (#d97757) for the selected component
 
 
 class Scene:
     """Triangles centred on the bbox centre, scaled into the unit bounding sphere, with unit face normals
-    and per-corner normals (smoothed across gentle bends, the face normal across creases)."""
+    and per-corner normals (smoothed across gentle bends, the face normal across creases).
+
+    src[i] is the index in the input `tris` of drawn triangle i (after decimation: of the original
+    triangle it was kept from), so ranges of Model.tris map onto drawn triangles (see select)."""
 
     def __init__(self, tris, colors=None):
         v = np.asarray(tris, dtype=np.float64).reshape(-1, 3, 3)
         c = None if colors is None else np.asarray(colors, np.uint8).reshape(-1, 3)
+        self.n_src = len(v)
         ok = np.isfinite(v).all(axis=(1, 2))
         v = v[ok]
         c = None if c is None else c[ok]
+        src = np.flatnonzero(ok)
         if len(v):
             lo, hi = v.reshape(-1, 3).min(0), v.reshape(-1, 3).max(0)
             centre = (lo + hi) / 2
@@ -86,6 +98,7 @@ class Scene:
         if len(v) > MAX_TRIS:
             v, sel = _decimate(v, MAX_TRIS)
             c = None if c is None else c[sel]
+            src = src[sel]
         n = np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0])
         length = np.linalg.norm(n, axis=1)
         good = length > 1e-12
@@ -95,6 +108,45 @@ class Scene:
         self.n = len(self.v)
         self.xyz = np.ascontiguousarray(self.v.transpose(2, 0, 1))   # (3, n, 3): x, y, z of each corner
         self.corner_normals, self.points = _corner_normals(self.v, self.normals, length[good])
+        self.src = src[good]
+        self._masks = {}                                  # "hidden"/"highlight" -> (selection, mask)
+
+    def select(self, sel, slot=None):
+        """Boolean mask over drawn triangles for a selection of input triangles: a (start, stop) range,
+        a list of ranges, or a boolean array over the input; None -> None. With a slot name the last
+        answer is cached, so passing the same selection every frame costs nothing."""
+        if sel is None:
+            return None
+        if slot is not None:
+            hit = self._masks.get(slot)
+            if hit is not None and (hit[0] is sel or (not isinstance(sel, np.ndarray)
+                                                      and not isinstance(hit[0], np.ndarray) and hit[0] == sel)):
+                return hit[1]
+        if isinstance(sel, np.ndarray) and sel.dtype == bool:
+            src_mask = np.zeros(self.n_src, bool)
+            k = min(len(sel), self.n_src)
+            src_mask[:k] = sel[:k]
+            mask = src_mask[self.src]
+        else:
+            ranges = [sel] if len(sel) == 2 and np.isscalar(sel[0]) else list(sel)
+            if len(ranges) == 1:
+                a, b = ranges[0]
+                mask = (self.src >= a) & (self.src < b)
+            else:
+                src_mask = np.zeros(self.n_src, bool)
+                for a, b in ranges:
+                    src_mask[max(int(a), 0):max(int(b), 0)] = True
+                mask = src_mask[self.src]
+        if slot is not None:
+            self._masks[slot] = (sel if isinstance(sel, np.ndarray) else _frozen(sel), mask)
+        return mask
+
+
+def _frozen(sel):
+    """A copy of a range selection that later edits to the caller's list cannot change."""
+    if len(sel) == 2 and np.isscalar(sel[0]):
+        return tuple(sel)
+    return [tuple(r) for r in sel]
 
 
 def _mix(x):
@@ -243,6 +295,35 @@ def fit_zoom(scene, camera: Camera, cols: int, rows: int, style: str = "hd") -> 
     return float(min(min(fits), 1e4)) if fits else 1.0
 
 
+def focus(scene, camera: Camera, cols: int, rows: int, sel) -> tuple[float, np.ndarray] | None:
+    """Zoom that makes the selected input triangles (see Scene.select) fill FIT of the view at `camera`
+    when their bounding-box centre is in the middle of the view, and that centre (scene coordinates; give
+    it to pan_to). None if nothing of the selection is drawn."""
+    if not isinstance(scene, Scene) or int(cols) <= 0 or int(rows) <= 0:
+        return None
+    mask = scene.select(sel)
+    if mask is None or not mask.any():
+        return None
+    p = scene.v[mask].reshape(-1, 3)
+    centre = (p.min(0) + p.max(0)) / 2
+    q = (p - centre) @ _rotation(camera.yaw, camera.pitch).T
+    w, h = int(cols) * SUB_X, int(rows) * SUB_Y
+    ex, ez = np.abs(q[:, 0]).max(), np.abs(q[:, 2]).max()
+    s1 = min(w, h) / 2
+    fits = [FIT * half / (e * s1) for e, half in ((ex, w / 2), (ez, h / 2)) if e > 1e-9]
+    return (float(min(min(fits), 1e4)) if fits else 1e4), centre
+
+
+def pan_to(point, camera: Camera, cols: int, rows: int) -> tuple[float, float]:
+    """camera.pan_x / pan_y that put `point` (scene coordinates) in the middle of a cols x rows view at
+    the camera's angle and zoom. The same for every style (all share the view's aspect)."""
+    w, h = max(int(cols), 1) * SUB_X, max(int(rows), 1) * SUB_Y
+    r = _rotation(camera.yaw, camera.pitch)
+    s = _scale(camera, w, h)
+    p = np.asarray(point, float)
+    return float(-(p @ r[0]) * s / w), float(-(p @ r[2]) * s / h)
+
+
 def _expand(counts):
     """For counts [2, 0, 3] return owner [0, 0, 2, 2, 2] and position-within-owner [0, 1, 0, 1, 2]."""
     owner = np.repeat(np.arange(len(counts)), counts)
@@ -281,9 +362,9 @@ class _Pixels:
         self.rgb = None                                   # (h, w, 3) direction tint, 0 where empty
 
 
-def _raster(scene, cam, w, h, direction=False):
+def _raster(scene, cam, w, h, direction=False, skip=None):
     """Rasterise the scene onto an (h, w) grid of square pixels. direction=True also fills px.rgb with
-    the direction tint, interpolated per pixel like the shade."""
+    the direction tint, interpolated per pixel like the shade. skip: mask of triangles not to draw."""
     out = _Pixels(h, w)
     if scene.n == 0 or w == 0 or h == 0:
         return out
@@ -308,6 +389,8 @@ def _raster(scene, cam, w, h, direction=False):
     r0 = np.maximum(np.ceil(ymin - 0.5), 0).astype(np.int64)
     r1 = np.minimum(np.ceil(ymax - 0.5) - 1, h - 1).astype(np.int64)
     keep = (r1 >= r0) & (_mx(x) > 0) & (_mn(x) < w)
+    if skip is not None:
+        keep &= ~skip
     idx = np.flatnonzero(keep)
     if len(idx) == 0:
         return out
@@ -543,13 +626,49 @@ def _style(px, style, rows, cols, base=None, edge=None):
     return Frame(chars.astype("<U1"), fg=np.rint(fg).astype(np.uint8))
 
 
+def _highlight(frame, px, on_px, style, rows, cols):
+    """Re-tint, in HIGHLIGHT_RGB shaded like the rest, every character cell (blocks: half block) whose
+    covered pixels are mostly highlighted triangles. Characters are untouched, so shading still reads."""
+    filled = ~np.isnan(px.shade)
+    lum = np.where(filled, px.shade, 0.0)
+    if style == "blocks":
+        b = BLOCK_SUB
+        count = _cells(filled, 2 * rows, cols, b, b)
+        hits = _cells(on_px, 2 * rows, cols, b, b)
+        mean = _cells(lum, 2 * rows, cols, b, b) / np.maximum(count, 1)
+        sel = (hits > 0) & (2 * hits >= count) & (count >= max(1, b * b // 2))
+        if not sel.any():
+            return frame
+        rgb = np.rint(_tint(HIGHLIGHT_RGB, mean)).astype(np.uint8)
+        top = frame.chars == "▀"
+        fg, bg = frame.fg.copy(), frame.bg.copy()
+        t, u = sel[0::2], sel[1::2]
+        fg[top & t] = rgb[0::2][top & t]
+        bg[top & u] = rgb[1::2][top & u]
+        only_bottom = ~top & u
+        fg[only_bottom] = rgb[1::2][only_bottom]
+        return Frame(frame.chars, fg=fg, bg=bg)
+    count = _cells(filled, rows, cols)
+    hits = _cells(on_px, rows, cols)
+    sel = (hits > 0) & (2 * hits >= count)
+    if not sel.any():
+        return frame
+    mean = _cells(lum, rows, cols) / np.maximum(count, 1)
+    fg = np.full((rows, cols, 3), 255, np.uint8) if frame.fg is None else frame.fg.copy()
+    fg[sel] = np.rint(_tint(HIGHLIGHT_RGB, mean[sel]))
+    return Frame(frame.chars, fg=fg, bg=frame.bg)
+
+
 def draw(scene_or_image, camera: Camera, cols: int, rows: int, style: str = "hd", axes: bool = False,
-         mode: str | None = None, solid=DEFAULT_SOLID) -> Frame:
+         mode: str | None = None, solid=DEFAULT_SOLID, highlight=None, hidden=None) -> Frame:
     """Render a Scene (or a 2-D brightness image, NaN = empty) into a cols x rows Frame.
 
     mode is one of COLOR_MODES; None means "file" when the scene has colours, else "off". "file" without
     colours and "direction" on a flat image fall back to "off". solid: (r, g, b) for mode "solid".
-    axes=True adds the X/Y/Z marker for a Scene in views of at least 40x14 (never for a flat image)."""
+    axes=True adds the X/Y/Z marker for a Scene in views of at least 40x14 (never for a flat image).
+    hidden / highlight select input triangles (Model.tris indices, see Scene.select: a (start, stop)
+    range, a list of ranges or a boolean mask): hidden ones are not drawn, highlighted ones are tinted
+    HIGHLIGHT_RGB in every style and mode. Both are ignored for a flat image."""
     if style not in STYLES:
         raise ValueError(f"unknown style {style!r}; choose one of {', '.join(STYLES)}")
     is_scene = isinstance(scene_or_image, Scene)
@@ -561,8 +680,15 @@ def draw(scene_or_image, camera: Camera, cols: int, rows: int, style: str = "hd"
     cols, rows = max(int(cols), 0), max(int(rows), 0)
     w, h = (cols * BLOCK_SUB, rows * 2 * BLOCK_SUB) if style == "blocks" else (cols * SUB_X, rows * SUB_Y)
     edge = None
+    hl = None
     if is_scene:
-        px = _raster(scene_or_image, camera, w, h, direction=mode == "direction")
+        skip = scene_or_image.select(hidden, "hidden")
+        hl = scene_or_image.select(highlight, "highlight")
+        if hl is not None and skip is not None:
+            hl = hl & ~skip
+        if hl is not None and not hl.any():
+            hl = None
+        px = _raster(scene_or_image, camera, w, h, direction=mode == "direction", skip=skip)
         if style == "hd":
             edge = _edges(px)
     else:
@@ -579,6 +705,8 @@ def draw(scene_or_image, camera: Camera, cols: int, rows: int, style: str = "hd"
     elif mode == "direction" and px.rgb is not None:
         base = px.rgb
     frame = _style(px, style, rows, cols, base, edge)
+    if hl is not None and w and h:
+        frame = _highlight(frame, px, (px.tri >= 0) & hl[np.maximum(px.tri, 0)], style, rows, cols)
     if axes and is_scene and cols >= AXES_MIN[0] and rows >= AXES_MIN[1]:
         frame = draw_axes(frame, camera, style)
     return frame

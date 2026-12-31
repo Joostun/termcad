@@ -6,6 +6,14 @@ render; at most one render is pending at a time, so a burst of keys draws one fr
 Scale: camera.zoom = fit * user_zoom. `fit` makes the part fill the view and is recomputed
 only on load, reset, preset views, style change and resize, never while turning or changing the colour
 mode, so a turn never changes the scale. The status line shows user_zoom (1.0x = fitted).
+
+Tree panel (partty.tree): shown on the left when the file has a SolidWorks tree and the terminal is at
+least 100 columns wide; t toggles it, and that choice then holds across resizes. Tab moves focus
+between the tree and the part. In the tree the arrows move the selection (they never turn the part),
+Enter zooms to the selected component, h hides or shows it; the other view keys work as usual. The
+selected component is drawn in the accent colour; a feature only shows its details. Enter also makes the
+component's centre the pivot: turning, zooming and resizing keep it in the middle of the view until r
+(reset), w/a/s/d (pan) or another file.
 """
 from __future__ import annotations
 
@@ -21,7 +29,7 @@ from rich.text import Text
 from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import VerticalScroll
+from textual.containers import Horizontal, VerticalScroll
 from textual.screen import ModalScreen
 from textual.strip import Strip
 from textual.suggester import Suggester
@@ -36,6 +44,9 @@ from partty.types import Camera, LoadError
 
 from partty import render
 from partty.render import COLOR_MODES, DEFAULT_SOLID, hex_of, parse_hex
+from partty.tree import Details, TreePanel, TreeView, details_text
+
+TREE_MIN_WIDTH = 100   # the tree panel opens by itself only in terminals at least this wide
 
 ACCENT = "#d97757"  # the one accent colour: prompt, file name, errors
 
@@ -62,10 +73,15 @@ HELP_GROUPS = {
     "VIEW": [("1", "front", "5", "top"), ("2", "back", "6", "bottom"), ("3", "left", "7", "iso"),
              ("4", "right"), ("m", "change style"), ("c", "color mode"), ("x", "axis marker")],
     "FILES": [("[", "previous file"), ("]", "next file"), (None, "drop a file to open it"), ("q", "quit")],
+    "TREE": [("t", "show / hide panel"), ("tab", "tree ↔ part"), ("↑ ↓", "select"),
+             ("← →", "collapse / expand"), ("enter", "zoom to it"), ("h", "hide / show it")],
     "COMMANDS": [("/open", "<path>"), ("/view", "<name>"), ("/style", "<name>"), ("/color", "<mode|#hex>"),
                  ("/info", "")],
 }
-HELP_COLUMNS = (("MOVE", "FILES"), ("VIEW", "COMMANDS"))
+# Layouts by available width: three columns of COL_W3 (fits 80x24), two of COL_W, else one.
+HELP_COLUMNS3 = (("MOVE", "FILES"), ("VIEW", "COMMANDS"), ("TREE",))
+HELP_COLUMNS = (("MOVE", "TREE", "FILES"), ("VIEW", "COMMANDS"))
+COL_W3 = 24
 COL_W = 30  # width of the left column in the two-column panel
 
 # Mouse drag: degrees per cell. Cells are about twice as tall as wide, so a column turns
@@ -108,23 +124,43 @@ def _help_block(name: str) -> list[Text]:
 
 
 def help_text(width: int) -> Text:
-    """The help panel: two aligned columns when they fit, else one column (the panel scrolls)."""
+    """The help panel: three aligned columns when they fit (80x24), else two, else one (it scrolls)."""
     out: list[Text] = []
     if width >= 2 * COL_W + 2:
-        for left_name, right_name in zip(*HELP_COLUMNS):
-            left, right = _help_block(left_name), _help_block(right_name)
-            for i in range(max(len(left), len(right))):
-                t = left[i].copy() if i < len(left) else Text()
-                t.pad_right(COL_W - len(t))
-                if i < len(right):
-                    t.append_text(right[i])
-                out.append(t)
-            out.append(Text())
+        layout, col_w = (HELP_COLUMNS3, COL_W3) if width >= 3 * COL_W3 else (HELP_COLUMNS, COL_W)
+        cols = []
+        for names in layout:
+            lines: list[Text] = []
+            for name in names:
+                lines += ([Text()] if lines else []) + _help_block(name)
+            cols.append(lines)
+        for i in range(max(map(len, cols))):
+            t = Text()
+            for j, col in enumerate(cols):
+                if i < len(col):
+                    t.append_text(col[i])
+                if j < len(cols) - 1:
+                    t.pad_right((j + 1) * col_w - len(t))
+            t.rstrip()
+            out.append(t)
+        out.append(Text())
     else:
-        for name in ("MOVE", "VIEW", "FILES", "COMMANDS"):
+        for name in ("MOVE", "VIEW", "TREE", "FILES", "COMMANDS"):
             out += _help_block(name) + [Text()]
     out.append(Text.assemble(("? ", KEY), ("or ", DESC), ("Esc ", KEY), ("closes this panel", DESC)))
     return Text("\n").join(out)
+
+
+def is_confirm(e: Exception) -> bool:
+    """The SolidWorks loader's "ask before converting this big assembly" (ConfirmNeeded, with .count)."""
+    try:
+        from partty.loaders import solidworks
+        cls = getattr(solidworks, "ConfirmNeeded", None)
+    except Exception:  # the loader may not be importable here; fall back to the class name
+        cls = None
+    if cls is not None and isinstance(e, cls):
+        return True
+    return any(c.__name__ == "ConfirmNeeded" for c in type(e).__mro__)
 
 
 def norm_yaw(a: float) -> float:
@@ -327,7 +363,7 @@ class Prompt(Input):
 class View(Widget, can_focus=True):
     """Shows the last drawn Frame, or a hint when nothing is loaded."""
 
-    DEFAULT_CSS = "View { height: 1fr; }"
+    DEFAULT_CSS = "View { height: 1fr; width: 1fr; }"
 
     def __init__(self) -> None:
         super().__init__()
@@ -348,12 +384,19 @@ class View(Widget, can_focus=True):
         return Strip.blank(w)
 
     def on_resize(self, event: events.Resize) -> None:
+        if self.app.tree_pref is None:      # the panel opens / closes by itself with the terminal width
+            self.app.update_tree_panel()
         self.app.refit()
 
     def on_key(self, event: events.Key) -> None:
         focused = self.screen.focused
         if isinstance(focused, Prompt):  # keys that were queued behind "/" belong to the prompt
             focused.post_message(events.Key(event.key, event.character))
+            event.stop()
+            event.prevent_default()
+            return
+        if event.key == "tab" and self.app.tree_visible():
+            self.app.focus_tree()
             event.stop()
             event.prevent_default()
             return
@@ -398,6 +441,7 @@ class Partty(App):
     Screen { layers: base overlay; }
     Prompt { border: round $foreground 50%; height: 3; }
     Prompt:focus { border: round #d97757; }
+    #main { height: 1fr; }
     """
     BINDINGS = [Binding("ctrl+c", "quit", "Quit", show=False, priority=True)]
 
@@ -431,12 +475,20 @@ class Partty(App):
         self.color_mode = "off"
         self.generation = 0
         self._pending = False
+        self.tree_pref: bool | None = None   # None: automatic (wide terminal + a tree); t sets it
+        self.tree_picked = False   # the user has used the tree since the load: highlight its selection
+        self.pivot = None          # scene point kept in the middle of the view (Enter on a component)
+        self.hidden = None         # ranges of Model.tris the user hid in the tree (h), or None
+        self.confirm = None        # (path, count) while asking whether to convert a big assembly
+        self._drawn_highlight = None
 
     def compose(self) -> ComposeResult:
         header = Static("no file", id="header")
         header.border_title = "partty"
         yield header
-        yield View()
+        with Horizontal(id="main"):
+            yield TreePanel()
+            yield View()
         yield StatusLine(id="status")
         yield CommandList()
         yield Prompt(placeholder="Press / for commands, or drop a file here", suggester=PathSuggester(),
@@ -444,6 +496,7 @@ class Partty(App):
 
     def on_mount(self) -> None:
         self.query_one(View).focus()
+        self.query_one(TreeView).set_tree(None)
         self.update_status()
         if self.start_path:
             self.open_path(Path(self.start_path).expanduser())
@@ -470,9 +523,13 @@ class Partty(App):
                     except Exception:  # a fitting bug must not stop the part from drawing
                         self.fit = 1.0
                 self.apply_zoom()
+            if self.pivot is not None and self.scene is not None:
+                self.camera.pan_x, self.camera.pan_y = render.pan_to(self.pivot, self.camera, cols, rows)
+            self._drawn_highlight = self.highlight()
             try:
                 frame = render.draw(source, self.camera, cols, rows, self.style, axes=self.axes,
-                                    mode=self.color_mode, solid=self.solid)
+                                    mode=self.color_mode, solid=self.solid,
+                                    highlight=self._drawn_highlight, hidden=self.hidden)
                 view.strips = frame_to_strips(frame)
             except Exception as e:  # a renderer bug must not crash the viewer
                 self.message, self.error = f"draw failed: {e}", True
@@ -502,7 +559,8 @@ class Partty(App):
                 left.append_text(msg)
                 left.append(GAP)
         else:
-            for key, desc in HINTS:
+            hints = HINTS + ([("t", "tree")] if self.has_tree() else [])
+            for key, desc in hints:
                 pair = Text.assemble((key, KEY), (" " + desc, DESC), GAP)
                 if len(left) + len(pair) + len(help_hint) > room:
                     break
@@ -598,7 +656,8 @@ class Partty(App):
         self.request_render()
 
     def zoom_by(self, f: float) -> None:
-        self.user_zoom = max(0.05, min(50.0, self.user_zoom * f))
+        # Enter on a small component may zoom past 50x; +/- then work from there.
+        self.user_zoom = max(0.05, min(max(50.0, self.user_zoom), self.user_zoom * f))
         self.apply_zoom()
         self.request_render()
 
@@ -618,6 +677,8 @@ class Partty(App):
     def handle_view_key(self, key: str, char: str | None) -> bool:
         arrows = {"right": (1, 0), "left": (-1, 0), "up": (0, 1), "down": (0, -1)}
         pans = {"w": (0, 0.05), "s": (0, -0.05), "a": (-0.05, 0), "d": (0.05, 0)}
+        if self.answer_confirm(key, char):
+            return True
         if key == "escape":
             return self.cancel_load()
         mod, _, base = key.rpartition("+")
@@ -630,6 +691,7 @@ class Partty(App):
         elif char == "-":
             self.zoom_by(1 / 1.25)
         elif char in pans:
+            self.pivot = None                    # panning leaves the component pivot (pan stays as it is)
             self.camera.pan_x += pans[char][0]
             self.camera.pan_y += pans[char][1]
             self.request_render()
@@ -643,7 +705,10 @@ class Partty(App):
         elif char == "x":
             self.axes = not self.axes
             self.request_render()
+        elif char == "t":
+            self.toggle_tree()
         elif char == "r":
+            self.pivot = None
             self.camera = Camera()
             self.user_zoom = 1.0
             self.message = ""
@@ -662,6 +727,109 @@ class Partty(App):
         else:
             return False
         return True
+
+    # ---- tree panel --------------------------------------------------------
+    def has_tree(self) -> bool:
+        return self.model is not None and bool(getattr(self.model, "tree", None))
+
+    def tree_visible(self) -> bool:
+        return self.query_one(TreePanel).display
+
+    def update_tree_panel(self) -> None:
+        """Show the panel for a file with a tree: automatically when the terminal is wide enough, or as
+        the user last chose with t. Hidden when there is no tree. A change resizes the view (one refit)."""
+        want = self.has_tree() and (self.tree_pref if self.tree_pref is not None
+                                    else self.size.width >= TREE_MIN_WIDTH)
+        panel = self.query_one(TreePanel)
+        if panel.display != want:
+            panel.display = want
+            if not want and isinstance(self.screen.focused, TreeView):
+                self.focus_view()
+            # No render here: the view's width changes, and its resize refits and draws one frame.
+
+    def toggle_tree(self) -> None:
+        if not self.has_tree():
+            self.say("this file has no feature tree")
+            return
+        self.tree_pref = not self.tree_visible()
+        self.update_tree_panel()
+        if self.tree_pref:
+            self.focus_tree()
+
+    def focus_tree(self) -> None:
+        if self.tree_visible():
+            self.query_one(TreeView).focus()
+
+    def focus_view(self) -> None:
+        self.query_one(View).focus()
+
+    def selected_item(self):
+        return self.query_one(TreeView).item if self.has_tree() else None
+
+    def highlight(self):
+        """Triangle ranges of the selected component, while the panel is open and the user has used the
+        tree since the load; never for features (they have no triangles of their own)."""
+        if not (self.tree_picked and self.has_tree() and self.tree_visible() and self.scene is not None):
+            return None
+        it = self.selected_item()
+        return it.ranges() if it is not None and it.is_part() else None
+
+    def show_details(self) -> None:
+        it = self.selected_item()
+        self.query_one(Details).update(details_text(it) if it is not None else "")
+
+    def tree_selected(self) -> None:
+        """The selection moved: new details; a frame only if the highlight changes."""
+        self.tree_picked = True
+        self.show_details()
+        if self.highlight() != self._drawn_highlight:
+            self.request_render()
+
+    def tree_focus_changed(self) -> None:
+        if isinstance(self.screen.focused, TreeView) and not self.tree_picked:
+            self.tree_selected()
+
+    def zoom_to_selected(self) -> None:
+        """Enter: fit the view to the selected component and turn about its centre from now on."""
+        it = self.selected_item()
+        if it is None:
+            return
+        self.tree_selected()
+        if not it.is_part():
+            self.say(f"{it.label()}: a {it.node.kind}, nothing to zoom to")
+            return
+        if self.scene is None:
+            return
+        view = self.query_one(View)
+        cols, rows = view.size.width, view.size.height
+        got = render.focus(self.scene, self.camera, cols, rows, it.ranges())
+        if got is None:
+            self.say(f"{it.label()}: not drawn")
+            return
+        zoom, centre = got
+        self.pivot = centre
+        self.user_zoom = zoom / self.fit if self.fit else 1.0
+        self.apply_zoom()
+        self.say(f"zoomed to {it.label()}  (r resets)")
+        self.request_render()
+
+    def toggle_hidden(self) -> None:
+        """h: hide or show the selected component (and everything under it)."""
+        tv = self.query_one(TreeView)
+        it = tv.item
+        if it is None:
+            return
+        if not it.ranges():
+            what = "not drawn in this file" if it.node.kind == "component" else f"a {it.node.kind}: only components hide"
+            self.say(f"{it.label()}: {what}")
+            return
+        it.hidden = not it.hidden
+        ranges = [r for h in tv.hidden_items() for r in h.ranges()]
+        self.hidden = ranges or None
+        tv.refresh()
+        self.tree_selected()
+        self.say(f"{'hid' if it.hidden else 'showing'} {it.label()}" + ("  (h shows it again)" if it.hidden else ""))
+        self.request_render()
 
     # ---- files -----------------------------------------------------------
     def browse(self, step: int) -> None:
@@ -684,7 +852,7 @@ class Partty(App):
         if path is not None:
             self.open_path(path)
 
-    def open_path(self, path: Path) -> None:
+    def open_path(self, path: Path, convert_big: bool = False) -> None:
         if path.is_dir():
             files = supported_files(path)
             if not files:
@@ -692,10 +860,11 @@ class Partty(App):
                 return
             path = files[0]
         self.cancel_load(quiet=True)             # a newer open replaces a load still running
+        self.confirm = None
         self.generation += 1
         self._cancel = threading.Event()
         self.say(f"loading {path.name} …  (Esc cancels)")
-        self._load(path, self.generation, self._cancel)
+        self._load(path, self.generation, self._cancel, convert_big)
 
     def cancel_load(self, quiet: bool = False) -> bool:
         """Stop the running load, if any; the part on screen stays. Returns True if one was running."""
@@ -709,9 +878,9 @@ class Partty(App):
         return True
 
     @work(thread=True, group="load")
-    def _load(self, path: Path, gen: int, cancel: threading.Event) -> None:
+    def _load(self, path: Path, gen: int, cancel: threading.Event, convert_big: bool = False) -> None:
         try:
-            model = load(path, cancel=cancel)
+            model = load(path, cancel=cancel, convert_big=True) if convert_big else load(path, cancel=cancel)
             scene = bbox = None
             if model.tris is not None:
                 pts = model.tris.reshape(-1, 3)
@@ -722,7 +891,10 @@ class Partty(App):
             elif model.image is None:
                 raise LoadError(f"{path.name}: nothing to show in this file.")
         except LoadError as e:
-            self.call_from_thread(self._failed, gen, str(e))
+            if is_confirm(e):
+                self.call_from_thread(self._ask_convert, gen, path, getattr(e, "count", None), str(e))
+            else:
+                self.call_from_thread(self._failed, gen, str(e))
         except Exception as e:  # never show a traceback for a bad file
             self.call_from_thread(self._failed, gen, f"{path.name}: could not open ({type(e).__name__}: {e})")
         else:
@@ -733,11 +905,36 @@ class Partty(App):
             self._cancel.set()
             self.say(message, error=True)
 
+    def _ask_convert(self, gen: int, path: Path, count, message: str) -> None:
+        """The loader wants a yes before converting a big assembly through SolidWorks (slow)."""
+        if gen != self.generation:
+            return
+        self._cancel.set()
+        self.confirm = (path, count)
+        n = f"{count:,} components" if isinstance(count, int) else "many components"
+        self.say(f"{path.name} has {n}. Convert it through SolidWorks? y/n")
+
+    def answer_confirm(self, key: str, char: str | None) -> bool:
+        """y / n (or Esc) while the convert question is up. Other keys keep working."""
+        if self.confirm is None or not (char in ("y", "n", "Y", "N") or key == "escape"):
+            return False
+        path, _ = self.confirm
+        self.confirm = None
+        if char in ("y", "Y"):
+            self.open_path(path, convert_big=True)
+        else:
+            self.say(f"{path.name}: not converted")
+        return True
+
     def _loaded(self, gen: int, model, scene, bbox) -> None:
         if gen != self.generation:
             return  # a newer file was opened meanwhile, or the load was cancelled
         self._cancel.set()
         self.model, self.scene, self.bbox = model, scene, bbox
+        self.pivot, self.hidden, self.tree_picked = None, None, False
+        self.query_one(TreeView).set_tree(getattr(model, "tree", None))
+        self.update_tree_panel()
+        self.show_details()
         self.current = model.path  # [ and ] browse the folder of the part on screen, not of a failed load
         c = self.camera
         c.pan_x, c.pan_y = 0.0, 0.0  # a new part starts fitted and centred; turn and style carry over

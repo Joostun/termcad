@@ -69,6 +69,8 @@ partty respects [`NO_COLOR`](https://no-color.org): the interactive viewer goes 
 | `x` | Show / hide the X/Y/Z axis marker |
 | `r` | Reset view: iso, centred, fitted |
 | `[` / `]` | Previous / next part in the folder |
+| `t` | Show / hide the tree panel (SolidWorks files) |
+| `Tab` | Move focus between the tree panel and the part |
 | `?` | Show / hide the help panel |
 | `/` | Go to the prompt (matching commands are listed as you type) |
 | `Esc` | Back to the view, or close the help panel |
@@ -78,14 +80,40 @@ partty respects [`NO_COLOR`](https://no-color.org): the interactive viewer goes 
 
 `/open <path>`, `/view <front|back|left|right|top|bottom|iso>`, `/style <hd|ascii|code|blocks>`, `/color <off|file|direction|solid|#rrggbb>` (alone: lists the modes), `/info`, `/help`, `/quit`. Tab or Right arrow accepts a completion. You can also paste or drop a file path into the terminal: quotes, escaped spaces and `file://` URLs are handled.
 
+## Tree panel
+
+SolidWorks files come with their tree: the components of an assembly, or the features of a part. It opens on the left (about 30 columns) when the terminal is at least 100 columns wide, and stays closed in narrower ones; `t` opens or closes it, and partty then keeps your choice when the terminal is resized. Files without a tree have no panel.
+
+`Tab` moves focus between the tree and the part. In the tree:
+
+| Key | Action |
+|---|---|
+| `↑` `↓`, PgUp / PgDn, Home / End | Select |
+| `→` / `←` | Expand / collapse (or step to the first child / the parent) |
+| `Enter` | Zoom to the selected component |
+| `h` | Hide / show the selected component and everything in it |
+| `Esc` | Back to the part (also cancels a load) |
+
+The arrows never turn the part while the tree has focus. The other view keys (`1`–`7`, `m`, `c`, `x`, `+` `-`, `w` `a` `s` `d`, `r`, `[` `]`, `/`, `?`, `q`) work from the tree as well. A mouse click selects a row (a click on ▸ expands it) and the wheel scrolls.
+
+Icons: `+` extrude, `-` cut, `(` fillet, `/` chamfer, `o` hole, `#` pattern or mirror, `.` sketch, `□` component, `▤` folder. Repeats are grouped (`M6 bolt x24`). Suppressed items are dim; hidden ones are dim and say `hidden`; `~` marks a component drawn as an approximate box.
+
+The selected component is drawn in the accent colour, in every style and colour mode, once you have used the tree. A feature has no geometry of its own in partty, so selecting one only shows its details (type, dimensions, state) under the tree; nothing is highlighted. `Enter` fits the view to the component and makes its centre the pivot: turning, zooming and resizing keep it in the middle until you press `r`, pan with `w` `a` `s` `d`, or open another file. Only the rows on screen are drawn, so trees with tens of thousands of items scroll smoothly.
+
 ## SolidWorks
 
-SolidWorks files are a closed format and partty does not read their geometry itself.
+partty never modifies or saves a SolidWorks file. Files are parsed in a separate process that is stopped if it uses more than 25% of memory (at most 4 GB) or runs longer than 60 s; Esc cancels a load.
 
-- **Windows with SolidWorks installed:** partty asks SolidWorks (through COM) to open the file read-only and export STL to a temporary folder, then shows that in full 3D. A running SolidWorks is reused, the original file is never saved, and the result is cached in `%LOCALAPPDATA%\partty\cache` because conversion is slow. **This route has not been tested on a machine with SolidWorks.**
-- **Everywhere else:** partty shows the preview thumbnail that SolidWorks stores inside the file. It's a flat picture: you can zoom and pan it but not rotate it. For full 3D, export STL or 3MF from SolidWorks.
+- **Parts, on any computer:** partty shows the display mesh that SolidWorks saves inside the file (the triangles SolidWorks draws on screen), so the part opens in 3D and turns. This is **experimental**: the format is undocumented and was worked out from real files; it is checked to be a closed mesh and the status line says where the geometry came from. Curves are as coarse as SolidWorks' on-screen view. Files saved without display data fall back to the flat preview thumbnail.
+- **Assemblies, on any computer:** partty reads the component tree and places each component with its transform. A component uses, in order: an `.stl` / `.3mf` with the same name beside the assembly, the display mesh of its `.sldprt` beside the assembly, or a box from its bounding box (marked approximate). At most 150k triangles are drawn in total; each unique part is stored once, and if there are too many parts the smallest are drawn as boxes, which the status line says.
+- **Windows with SolidWorks installed:** partty asks SolidWorks (through COM) to open the file silently and read-only and export STL copies to a cache folder (`%LOCALAPPDATA%\partty\cache`), and reads the real feature tree. Assemblies with more than 200 components ask first (`y` / `n`). A running SolidWorks is reused and documents you already had open are left open. **This route has not been tested on a machine with SolidWorks.**
+- **The tree** lists features from the file (`KeyWords`); their order is approximate (by internal id) and suppression is only known through SolidWorks. Parts with no readable list say "Feature list needs SolidWorks".
 
-If a file has neither, partty says so and suggests exporting STL or 3MF.
+### Export
+
+    partty export part.sldasm [-o out.partty] [--force] [--yes]
+
+writes a `.partty` file (a zip of one STL per unique part plus a JSON file with transforms, tree and warnings) that opens on any computer with partty. With SolidWorks it holds the real meshes; without, what the file itself holds. It never overwrites the source, and overwrites an existing output only with `--force`.
 
 ## Development
 

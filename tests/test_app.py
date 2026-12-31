@@ -27,9 +27,18 @@ class FakeRender:
         self.fits.append((camera.yaw, camera.pitch, cols, rows, style))
         return self.FIT
 
-    def draw(self, source, camera, cols, rows, style, axes=False, mode=None, solid=None):
+    def focus(self, scene, camera, cols, rows, sel):
+        self.focused = sel
+        return 8.0, np.array([0.5, 0.0, 0.0])
+
+    def pan_to(self, point, camera, cols, rows):
+        return float(-point[0] * camera.zoom), 0.0
+
+    def draw(self, source, camera, cols, rows, style, axes=False, mode=None, solid=None, highlight=None,
+             hidden=None):
         self.draws += 1
         self.axes = axes
+        self.highlight, self.hidden = highlight, hidden
         self.mode, self.solid = mode, solid
         chars = np.full((rows, cols), "#", dtype="<U1")
         fg = np.zeros((rows, cols, 3), np.uint8)
@@ -324,7 +333,9 @@ def test_help_panel_fits_80x24_two_columns_and_one_column_when_narrow():
     narrow = help_text(40).plain.split("\n")
     assert max(map(len, narrow)) <= 32 and not any("MOVE" in l and "VIEW" in l for l in narrow)
     text = "\n".join(wide)
-    for key in ("shift+↑↓←→", "ctrl+↑↓←→", "w a s d", "axis marker", "previous file", "/open <path>", "/info", "q  quit"):
+    assert "TREE" in wide[0]                                  # three columns at 80x24
+    for key in ("shift+↑↓←→", "ctrl+↑↓←→", "w a s d", "axis marker", "previous file", "/open <path>", "/info", "q  quit",
+                "show / hide panel", "tree ↔ part", "collapse / expand", "zoom to it", "hide / show it"):
         assert key in text
 
 
@@ -574,3 +585,252 @@ async def test_load_warnings_show_in_status(fr, monkeypatch):
     async with app.run_test(size=(120, 30)) as pilot:
         await pilot.pause()
         assert "3 small parts drawn as boxes" in status(app)
+
+
+# ---- tree panel ----------------------------------------------------------
+from partty.app import TreePanel, TreeView  # noqa: E402
+from partty.tree import Details  # noqa: E402
+from partty.types import Node  # noqa: E402
+
+TRIS3 = np.concatenate([TRI, TRI + 100, TRI + 200])
+
+
+def tree_model(path):
+    sub = Node("Sub-1", kind="component", type="assembly", tris=(1, 3), children=[
+        Node("bolt-1", kind="component", type="part", tris=(1, 2), details={"file": "bolt.SLDPRT"}),
+        Node("bolt-2", kind="component", type="part", tris=(2, 3), details={"file": "bolt.SLDPRT"})])
+    return Model(Path(path), tris=TRIS3.copy(), tree=[
+        Node("A-1", kind="component", type="part", tris=(0, 1), approx=True, details={"file": "a.SLDPRT"}),
+        sub,
+        Node("Fillet1", kind="feature", type="Fillet", suppressed=True, details={"dimensions": "D1 = R5.00"})])
+
+
+@pytest.fixture
+def tree_fr(fr, monkeypatch):
+    def load_(path, cancel=None):
+        return tree_model(path) if "tree" in str(path) else fake_load(path, cancel)
+    monkeypatch.setattr(app_mod, "load", load_)
+    return fr
+
+
+def panel(app):
+    return app.query_one(TreePanel)
+
+
+def tv(app):
+    return app.query_one(TreeView)
+
+
+async def test_tree_panel_visibility_rules(tree_fr):
+    app = Partty("tree.sldasm")
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(app, pilot)
+        assert panel(app).display and panel(app).outer_size.width == 30           # wide terminal + a tree: open
+        assert app.query_one(View).size.width == 90
+        assert "t tree" in status(app)
+        await pilot.resize_terminal(90, 30)
+        await settle(app, pilot)
+        assert not panel(app).display and app.query_one(View).size.width == 90   # under 100 columns: hidden
+        await pilot.press("t")
+        await settle(app, pilot)
+        assert panel(app).display and app.screen.focused is tv(app)         # t opens it and focuses it
+        await pilot.resize_terminal(120, 30)
+        await pilot.press("t")
+        await settle(app, pilot)
+        assert not panel(app).display and isinstance(app.screen.focused, View)
+        await pilot.resize_terminal(130, 30)                                # the user's choice holds
+        await settle(app, pilot)
+        assert not panel(app).display
+        app.open_path(Path("part.stl"))                                      # no tree: hidden, t says so
+        await settle(app, pilot)
+        await pilot.press("t")
+        await pilot.pause()
+        assert not panel(app).display and "no feature tree" in status(app) and "t tree" not in status(app)
+
+
+async def test_tree_hidden_by_default_when_narrow_and_no_tree(tree_fr):
+    app = Partty("tree.sldasm")
+    async with app.run_test(size=(99, 30)) as pilot:
+        await settle(app, pilot)
+        assert not panel(app).display
+    app = Partty("part.stl")
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(app, pilot)
+        assert not panel(app).display
+
+
+async def test_tab_moves_focus_and_arrows_in_tree_never_turn(tree_fr):
+    app = Partty("tree.sldasm")
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(app, pilot)
+        assert isinstance(app.screen.focused, View)
+        await pilot.press("tab")
+        assert app.screen.focused is tv(app)
+        cam = (app.camera.yaw, app.camera.pitch)
+        await pilot.press("down", "up", "shift+left", "ctrl+right", "down")
+        assert (app.camera.yaw, app.camera.pitch) == cam                    # arrows never turn from the tree
+        assert tv(app).item.node.name == "Sub-1"
+        await pilot.press("right")                                          # expand
+        assert [r.label() for r in tv(app).rows] == ["A-1", "Sub-1", "bolt x2", "Fillet1"]
+        await pilot.press("right")                                          # open already: to first child
+        assert tv(app).item.label() == "bolt x2"
+        await pilot.press("left")                                           # closed: to the parent
+        assert tv(app).item.label() == "Sub-1"
+        await pilot.press("left")                                           # open: collapse
+        assert len(tv(app).rows) == 3
+        await pilot.press("end")
+        assert tv(app).item.node.name == "Fillet1"
+        await pilot.press("home")
+        assert tv(app).sel == 0
+        await pilot.press("m")                                              # view keys still work
+        assert app.style == "ascii"
+        await pilot.press("tab")
+        assert isinstance(app.screen.focused, View)
+        await pilot.press("right")
+        assert app.camera.yaw == cam[0] + 5                                 # arrows turn again
+        await pilot.press("tab", "escape")                                  # Esc in the tree: back to the view
+        assert isinstance(app.screen.focused, View)
+        await pilot.press("tab", "slash")                                   # / still opens the prompt
+        assert isinstance(app.screen.focused, Prompt)
+
+
+async def test_highlight_components_only_and_details_for_features(tree_fr):
+    app = Partty("tree.sldasm")
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(app, pilot)
+        assert tree_fr.highlight is None                                    # nothing picked yet
+        await pilot.press("tab")
+        await pilot.pause()
+        assert tree_fr.highlight == [(0, 1)]                                # selected component, accent tint
+        n = tree_fr.draws
+        await pilot.press("down", "right", "down")
+        await pilot.pause()
+        assert tree_fr.highlight == [(1, 2), (2, 3)]                        # "bolt x2": both copies
+        assert tree_fr.draws - n <= 3
+        await pilot.press("end")
+        await pilot.pause()
+        assert tree_fr.highlight is None                                    # a feature: details only
+        details = str(app.query_one(Details).render())
+        assert "Fillet1" in details and "Fillet" in details and "D1 = R5.00" in details and "suppressed" in details
+        n = tree_fr.draws
+        await pilot.press("up", "down")                                     # back to the feature
+        await pilot.pause()
+        assert tree_fr.highlight is None
+        await pilot.press("t")                                              # closed panel: no highlight
+        await settle(app, pilot)
+        await pilot.press("t", "home")
+        await settle(app, pilot)
+        assert tree_fr.highlight == [(0, 1)]
+        await pilot.press("t")
+        await settle(app, pilot)
+        assert tree_fr.highlight is None
+
+
+async def test_feature_moves_draw_nothing(tree_fr):
+    app = Partty("tree.sldasm")
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("tab", "end")
+        await pilot.pause()
+        n = tree_fr.draws
+        await pilot.press("h")                                              # a feature cannot hide
+        await pilot.pause()
+        assert tree_fr.draws == n and tree_fr.hidden is None and "only components hide" in status(app)
+
+
+async def test_h_hides_and_shows_a_component(tree_fr):
+    app = Partty("tree.sldasm")
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("tab", "down", "h")
+        await pilot.pause()
+        assert tree_fr.hidden == [(1, 3)]
+        assert tree_fr.highlight is None or tree_fr.highlight == [(1, 3)]
+        line = "".join(s.text for s in tv(app).render_line(1))
+        assert "hidden" in line and "Sub-1" in line
+        assert any(s.style and s.style.dim for s in tv(app).render_line(1) if s.text.strip() == "Sub-1")
+        await pilot.press("up", "h")
+        await pilot.pause()
+        assert sorted(tree_fr.hidden) == [(0, 1), (1, 3)]
+        await pilot.press("h", "down", "h")
+        await pilot.pause()
+        assert tree_fr.hidden is None and "hidden" not in "".join(s.text for s in tv(app).render_line(1))
+
+
+async def test_enter_zooms_to_component_and_pivots_there(tree_fr):
+    app = Partty("tree.sldasm")
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("tab", "down", "enter")
+        await pilot.pause()
+        assert tree_fr.focused == [(1, 3)]
+        assert app.camera.zoom == pytest.approx(8.0) and app.user_zoom == pytest.approx(8.0 / tree_fr.FIT)
+        assert app.camera.pan_x == pytest.approx(-0.5 * 8.0)               # pivot moved to the middle
+        await pilot.press("tab", "plus")
+        await pilot.pause()
+        assert app.camera.pan_x == pytest.approx(-0.5 * 8.0 * 1.25)        # zoom keeps the pivot centred
+        await pilot.press("r")
+        await pilot.pause()
+        assert app.pivot is None and app.camera.pan_x == 0
+        await pilot.press("tab", "end", "enter")                            # a feature: nothing to zoom to
+        await pilot.pause()
+        assert app.camera.pan_x == 0 and "nothing to zoom to" in status(app)
+
+
+async def test_tree_rows_icons_grouping_and_dim_suppressed(tree_fr):
+    app = Partty("tree.sldasm")
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(app, pilot)
+        text = lambda y: "".join(s.text for s in tv(app).render_line(y))
+        assert text(0).startswith("   □ A-1~") and text(1).startswith(" ▸ □ Sub-1")
+        assert text(2).startswith("   ( Fillet1")
+        assert len(text(0)) == 29
+        fillet = [s for s in tv(app).render_line(2) if "Fillet1" in s.text]
+        assert fillet and fillet[0].style.dim                               # suppressed: dim
+        assert not [s for s in tv(app).render_line(0) if "A-1" in s.text][0].style.dim
+
+
+async def test_confirm_needed_asks_then_converts(fr, monkeypatch):
+    class ConfirmNeeded(LoadError):
+        def __init__(self, msg, count):
+            super().__init__(msg)
+            self.count = count
+
+    calls = []
+
+    def load_(path, cancel=None, **kw):
+        calls.append(kw)
+        if not kw.get("convert_big"):
+            raise ConfirmNeeded("big", 340)
+        return Model(Path(path), tris=TRI.copy())
+
+    monkeypatch.setattr(app_mod, "load", load_)
+    app = Partty("Arm.SLDASM")
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(app, pilot)
+        assert "Arm.SLDASM has 340 components. Convert it through SolidWorks? y/n" in status(app)
+        assert app.model is None
+        await pilot.press("n")
+        await settle(app, pilot)
+        assert app.model is None and "not converted" in status(app) and len(calls) == 1
+        app.open_path(Path("Arm.SLDASM"))
+        await settle(app, pilot)
+        await pilot.press("y")
+        await settle(app, pilot)
+        assert calls[-1] == {"convert_big": True} and app.model is not None
+
+
+async def test_one_frame_per_tree_key(tree_fr):
+    app = Partty("tree.sldasm")
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("tab")
+        await settle(app, pilot)
+        for key in ("down", "right", "down", "up", "h", "h", "enter", "t", "t"):
+            n = tree_fr.draws
+            await pilot.press(key)
+            await settle(app, pilot)
+            assert tree_fr.draws - n <= 1, key
+        n = tree_fr.draws
+        await pilot.pause(0.5)
+        assert tree_fr.draws == n                                            # nothing while idle

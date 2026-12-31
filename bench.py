@@ -48,16 +48,20 @@ def main():
         scene = Scene(tris, colors)
         build = (time.perf_counter() - t) * 1000
         print(f"{name}: {len(tris):,} input -> {scene.n:,} drawn, Scene build {build:.0f} ms")
-        runs_of = [(style, None) for style in STYLES] + [("hd", "direction"), ("ascii", "direction")]
-        for style, mode in runs_of:
+        n = len(tris)
+        # Tree panel: a third of the part hidden, a fifth highlighted (the selected component).
+        tree = {"hidden": [(0, n // 3)], "highlight": (n // 3, n // 3 + n // 5)}
+        runs_of = [(style, None, {}) for style in STYLES] + [("hd", "direction", {}), ("ascii", "direction", {})]
+        runs_of += [("hd", None, tree), ("blocks", None, tree)]
+        for style, mode, extra in runs_of:
             for cols, rows in ((COLS, ROWS), BIG):
-                draw(scene, cams[0], cols, rows, style, mode=mode)   # warm-up (also loads source text)
+                draw(scene, cams[0], cols, rows, style, mode=mode, **extra)   # warm-up (also loads source text)
                 times, raw = [], []
                 for cam in cams:
                     runs = []
                     for _ in range(REPEATS):
                         t = time.perf_counter()
-                        draw(scene, cam, cols, rows, style, mode=mode)
+                        draw(scene, cam, cols, rows, style, mode=mode, **extra)
                         runs.append((time.perf_counter() - t) * 1000)
                     times.append(min(runs))
                     raw.append(max(runs))
@@ -68,7 +72,8 @@ def main():
                 else:
                     verdict = "(info)"
                 label = style if mode is None else f"{style}+{mode[:3]}"
-                print(f"  {label:9s} {cols}x{rows}: median {med:5.1f} ms  max {worst:5.1f} ms  "
+                label += "+tree" if extra else ""
+                print(f"  {label:11s} {cols}x{rows}: median {med:5.1f} ms  max {worst:5.1f} ms  "
                       f"(slowest single run {max(raw):5.1f} ms, {len(cams)} views)  {verdict}")
     print("PASS" if ok else "FAIL", f"(budget {BUDGET_MS:.0f} ms per frame)")
     return 0 if ok else 1
