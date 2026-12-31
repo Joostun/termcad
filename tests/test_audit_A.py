@@ -421,3 +421,15 @@ def test_ctrl_c_kills_at_once_when_not_polite(tmp_path, tmpd, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         sandbox.load_isolated(p, _target=T + "polite")
     assert not alive(box["pid"]) and no_folders(tmpd)
+
+
+# ---------------------------------------------------------------- review round 1: finding 3
+
+def test_print_shows_warnings_cleaned(tmp_path, capsys, monkeypatch):
+    real = sandbox.load
+    monkeypatch.setattr(sandbox, "load", lambda path, **kw: real(path, _target=T + "evil_model", **kw))
+    p = small_3mf(tmp_path / "a.3mf")
+    assert cli.main([str(p), "--print", "--size", "30x10"]) == 0
+    out, err = capsys.readouterr()
+    assert "warning: warn" in err and "pwn" in err
+    assert_clean(out, err)
