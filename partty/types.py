@@ -39,3 +39,6 @@ class Frame:
 # loaders:  load(path) -> Model            exactly one of tris / image is set
 # render:   Scene(tris)                    centred, scaled, normals precomputed
 #           draw(scene_or_image, camera, cols, rows, style) -> Frame
+#           fit_zoom(scene, camera, cols, rows, style) -> float
+#                                          zoom that makes the part fill the view at this camera
+# axes:     draw_axes(frame, camera, style) -> Frame   X/Y/Z marker, bottom-left
