@@ -213,7 +213,9 @@ def test_code_style_flows_through_filled_cells_only():
     filled = f.chars != " "
     assert not filled[18:22, 36:44].any()                  # hole stays empty
     text = "".join(f.chars[filled])
-    assert "def" in text and "import" in text              # partty's own source, whitespace removed
+    from partty.render import _source
+    src = "".join(_source()[0])
+    assert text == src[:len(text)] and "import" in text      # partty's own source, in order, no whitespace
     assert len(np.unique(f.fg[filled].reshape(-1, 3), axis=0)) > 5   # syntax colours * shading
     assert (f.fg[~filled] == 0).all()
 

@@ -17,6 +17,8 @@ from rich.text import Text
 from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.containers import VerticalScroll
+from textual.screen import ModalScreen
 from textual.strip import Strip
 from textual.suggester import Suggester
 from textual.widget import Widget
@@ -33,11 +35,72 @@ VIEWS = {
     "front": (0, 0), "back": (180, 0), "left": (90, 0), "right": (-90, 0),
     "top": (0, 90), "bottom": (0, -90), "iso": (-35, 30),
 }
-COMMANDS = ("/open", "/view", "/style", "/info", "/help", "/quit")
-HELP = """\
-arrows turn 5°   shift+arrows 45°   drag turn   + - wheel zoom   w a s d pan
-1-7 front back left right top bottom iso   m style   x axes   r reset   [ ] prev/next file
-/open <path>  /view <name>  /style <name>  /info  /help  /quit   (or paste a path)"""
+COMMANDS = {
+    "/open": "open a file or folder", "/view": "front back left right top bottom iso",
+    "/style": "ascii color code blocks", "/info": "details of the open file",
+    "/help": "keys and commands", "/quit": "leave partty",
+}
+KEY = Style(bold=True, color="bright_white")   # keys: bright bold white
+DESC = Style(color="grey70")                    # descriptions: softer, still easy to read
+HEAD = Style(bold=True, color=ACCENT)
+HINTS = [("←↑↓→", "turn"), ("+/-", "zoom"), ("m", "style")]  # dropped from the right when narrow
+GAP = "   "
+
+# Help panel: (key, description) rows per group; a key of None is a plain line.
+HELP_GROUPS = {
+    "MOVE": [("← →", "turn"), ("↑ ↓", "tilt"), ("shift+↑↓←→", "big turn"), ("+ -", "zoom"),
+             ("w a s d", "pan"), ("r", "reset")],
+    "VIEW": [("1", "front", "5", "top"), ("2", "back", "6", "bottom"), ("3", "left", "7", "iso"),
+             ("4", "right"), ("m", "change style"), ("x", "axis marker")],
+    "FILES": [("[", "previous file"), ("]", "next file"), (None, "drop a file to open it"), ("q", "quit")],
+    "COMMANDS": [("/open", "<path>"), ("/view", "<name>"), ("/style", "<name>"), ("/info", "")],
+}
+HELP_COLUMNS = (("MOVE", "FILES"), ("VIEW", "COMMANDS"))
+COL_W = 30  # width of the left column in the two-column panel
+
+
+def _help_block(name: str) -> list[Text]:
+    rows = HELP_GROUPS[name]
+    keyw = max(len(r[0]) for r in rows if r[0]) + 2
+    if name == "COMMANDS":
+        keyw = 0
+    lines = [Text(name, HEAD)]
+    for r in rows:
+        t = Text()
+        if r[0] is None:
+            t.append(r[1], DESC)
+        elif name == "COMMANDS":
+            t.append(r[0], KEY)
+            t.append(" " + r[1] if r[1] else "", DESC)
+        else:
+            t.append(r[0].ljust(keyw), KEY)
+            t.append(r[1], DESC)
+            if len(r) == 4:  # second view preset on the same row
+                t.append(" " * (10 - len(r[1])))
+                t.append(r[2].ljust(keyw), KEY)
+                t.append(r[3], DESC)
+        lines.append(t)
+    return lines
+
+
+def help_text(width: int) -> Text:
+    """The help panel: two aligned columns when they fit, else one column (the panel scrolls)."""
+    out: list[Text] = []
+    if width >= 2 * COL_W + 2:
+        for left_name, right_name in zip(*HELP_COLUMNS):
+            left, right = _help_block(left_name), _help_block(right_name)
+            for i in range(max(len(left), len(right))):
+                t = left[i].copy() if i < len(left) else Text()
+                t.pad_right(COL_W - len(t))
+                if i < len(right):
+                    t.append_text(right[i])
+                out.append(t)
+            out.append(Text())
+    else:
+        for name in ("MOVE", "VIEW", "FILES", "COMMANDS"):
+            out += _help_block(name) + [Text()]
+    out.append(Text.assemble(("? ", KEY), ("or ", DESC), ("Esc ", KEY), ("closes this panel", DESC)))
+    return Text("\n").join(out)
 
 
 def norm_yaw(a: float) -> float:
@@ -161,6 +224,50 @@ def complete_path(arg: str, prefix: str) -> str | None:
     return None if best == tail else prefix + head + best
 
 
+class Panel(ModalScreen):
+    """A centred, bordered panel over the part (help or /info). ? or Esc closes it."""
+
+    DEFAULT_CSS = f"""
+    Panel {{ align: center middle; background: transparent; }}
+    Panel > VerticalScroll {{ width: auto; height: auto; max-width: 100%; max-height: 100%;
+        border: round {ACCENT}; padding: 0 2; background: $background; }}
+    Panel Static {{ width: auto; }}
+    """
+    BINDINGS = [Binding("escape", "close", show=False), Binding("question_mark", "close", show=False)]
+
+    def __init__(self, build) -> None:
+        super().__init__()
+        self.build = build  # width -> Text, so a resize can switch to one column
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll():
+            yield Static(self.build(self.app.size.width - 8))
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.query_one(Static).update(self.build(event.size.width - 8))
+
+    def action_close(self) -> None:
+        self.dismiss()
+
+
+class StatusLine(Widget):
+    """One line: key hints on the left (or the latest message), view status on the right."""
+
+    DEFAULT_CSS = "StatusLine { height: 1; padding: 0 1; }"
+
+    def render(self) -> Text:
+        return self.app.status_text(self.content_size.width)
+
+
+class CommandList(Static):
+    """Matching commands with a short description, just above the prompt while typing /..."""
+
+    DEFAULT_CSS = """
+    CommandList { layer: overlay; dock: bottom; margin: 0 1 3 1; height: auto; padding: 0 1;
+        background: $background; display: none; }
+    """
+
+
 class Prompt(Input):
     BINDINGS = [
         Binding("tab", "complete", "Complete", show=False),
@@ -240,7 +347,7 @@ class View(Widget, can_focus=True):
 class Partty(App):
     CSS = """
     #header { border: round $foreground 50%; border-title-color: #d97757; height: 3; padding: 0 1; }
-    #status { height: auto; padding: 0 2; color: $text-muted; }
+    Screen { layers: base overlay; }
     Prompt { border: round $foreground 50%; height: 3; }
     Prompt:focus { border: round #d97757; }
     """
@@ -267,8 +374,10 @@ class Partty(App):
         header.border_title = "partty"
         yield header
         yield View()
-        yield Static("", id="status")
-        yield Prompt(placeholder="/open <path>   /help", suggester=PathSuggester(), select_on_focus=False)
+        yield StatusLine(id="status")
+        yield CommandList()
+        yield Prompt(placeholder="Press / for commands, or drop a file here", suggester=PathSuggester(),
+                     select_on_focus=False)
 
     def on_mount(self) -> None:
         self.query_one(View).focus()
@@ -297,19 +406,42 @@ class Partty(App):
         self.update_status()
 
     def update_status(self) -> None:
+        self.query_one(StatusLine).refresh()
+
+    def view_name(self) -> str:
         c = self.camera
-        z = f"{c.zoom:.2f}".rstrip("0")
+        name = next((n for n, v in VIEWS.items() if v == (c.yaw, c.pitch)), None)
+        return name or f"yaw {c.yaw:g}  pitch {c.pitch:g}"
+
+    def status_text(self, width: int) -> Text:
+        z = f"{self.camera.zoom:.2f}".rstrip("0")
         z += "0" if z.endswith(".") else ""
-        line = f"yaw {c.yaw:g}  pitch {c.pitch:g}  zoom {z}x  {self.style}"
-        text = Text(line)
-        if self.has_colors() and self.style == "ascii":
-            text.append("    has colours: /style color")
+        right = Text(GAP.join((self.view_name(), f"{z}x", self.style)), DESC)
+        help_hint = Text.assemble(("?", KEY), (" help", DESC))
+        room = width - len(right) - len(GAP)
+        left = Text()
         if self.message:
-            first, _, rest = self.message.partition("\n")
-            text.append("    " + first, Style(bold=True, color=ACCENT if self.error else None))
-            if rest:
-                text.append("\n" + rest)
-        self.query_one("#status", Static).update(text)
+            first = self.message.partition("\n")[0]
+            msg = Text(first, Style(bold=True, color=ACCENT) if self.error else DESC)
+            msg.truncate(max(room - len(help_hint) - len(GAP), 0), overflow="ellipsis")
+            if len(msg):
+                left.append_text(msg)
+                left.append(GAP)
+        else:
+            for key, desc in HINTS:
+                pair = Text.assemble((key, KEY), (" " + desc, DESC), GAP)
+                if len(left) + len(pair) + len(help_hint) > room:
+                    break
+                left.append_text(pair)
+        left.append_text(help_hint)
+        pad = width - len(left) - len(right)
+        if pad < 1:
+            return left
+        return Text.assemble(left, " " * pad, right)
+
+    def open_panel(self, build) -> None:
+        if not isinstance(self.screen, Panel):
+            self.push_screen(Panel(build))
 
     def say(self, message: str, error: bool = False) -> None:
         self.message, self.error = message, error
@@ -384,6 +516,8 @@ class Partty(App):
             prompt.focus()
             prompt.value = "/"
             prompt.cursor_position = 1
+        elif char == "?":
+            self.open_panel(help_text)
         elif char == "q":
             self.exit()
         else:
@@ -450,6 +584,8 @@ class Partty(App):
             return  # a newer file was opened meanwhile
         self.model, self.scene, self.bbox = model, scene, bbox
         self.message, self.error = model.note, False
+        if not self.message and model.colors is not None and not self.no_color:
+            self.message = "has colours: m or /style color"
         self.query_one("#header", Static).update(self.header_text())
         self.request_render()
 
@@ -467,6 +603,15 @@ class Partty(App):
         return name + f"    {size}    {len(m.tris):,} tris"
 
     # ---- prompt ----------------------------------------------------------
+    def on_input_changed(self, event: Input.Changed) -> None:
+        listing = self.query_one(CommandList)
+        v = event.value
+        matches = [c for c in COMMANDS if c.startswith(v)] if v.startswith("/") and " " not in v else []
+        if matches:
+            w = max(map(len, matches)) + 3
+            listing.update(Text("\n").join(Text.assemble((c.ljust(w), KEY), (COMMANDS[c], DESC)) for c in matches))
+        listing.display = bool(matches)
+
     def on_input_submitted(self, event: Input.Submitted) -> None:
         text = event.value.strip()
         event.input.value = ""
@@ -481,7 +626,7 @@ class Partty(App):
     def run_command(self, text: str) -> None:
         cmd, _, arg = text.partition(" ")
         arg = arg.strip()
-        if cmd not in COMMANDS + ("/exit", "/q"):
+        if cmd not in (*COMMANDS, "/exit", "/q"):
             # Not a command: a pasted or typed path. "/word" alone is a typo'd command.
             if re.fullmatch(r"/\w*", text) and not Path(text).exists():
                 self.say(f"unknown command {text}, try /help", error=True)
@@ -505,9 +650,11 @@ class Partty(App):
             else:
                 self.say("styles: " + " ".join(render.STYLES))
         elif cmd == "/info":
-            self.say(self.info_text())
+            info = self.info_text()
+            self.open_panel(lambda w: Text("\n").join(
+                [Text("INFO", HEAD)] + [Text(p, DESC) for p in info.split("  |  ")]))
         elif cmd == "/help":
-            self.say("keys and commands\n" + HELP)
+            self.open_panel(help_text)
         else:
             self.exit()
 

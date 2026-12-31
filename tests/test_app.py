@@ -10,7 +10,7 @@ import pytest
 from textual import events
 
 import partty.app as app_mod
-from partty.app import Partty, Prompt, View, frame_to_strips, norm_yaw, parse_path
+from partty.app import CommandList, Panel, Partty, Prompt, View, frame_to_strips, help_text, norm_yaw, parse_path
 from partty.types import Frame, LoadError, Model
 
 
@@ -273,7 +273,7 @@ async def test_colour_hint_and_accent_errors(fr, monkeypatch):
         app.run_command("/open bad.stl")
         await settle(app, pilot)
         assert app.error and "damaged" in status(app)
-        assert "/style color" in status(app)               # old part kept, hint kept
+        assert app.model.colors is not None                # old part kept
 
 
 async def test_x_toggles_axes_without_extra_redraws(fr):
@@ -287,3 +287,75 @@ async def test_x_toggles_axes_without_extra_redraws(fr):
         assert fr.axes is False and fr.draws == n + 1     # one key, one frame
         await pilot.pause(0.5)
         assert fr.draws == n + 1
+
+
+def test_status_line_hints_and_view(fr):
+    app = Partty()
+    app.status_text  # bound method works without mounting for pure formatting
+    t = app.status_text(100).plain
+    assert t.startswith("←↑↓→ turn   +/- zoom   m style   ? help") and t.endswith("iso   1.0x   ascii")
+    assert len(t) == 100
+    app.camera.yaw = -120
+    app.camera.pitch = 15
+    assert app.status_text(100).plain.endswith("yaw -120  pitch 15   1.0x   ascii")
+    app.camera.yaw, app.camera.pitch = 0, 0
+    assert "front" in app.status_text(100).plain
+    narrow = app.status_text(50).plain                    # hints drop from the right, "? help" stays
+    assert "? help" in narrow and "m style" not in narrow and narrow.endswith("front   1.0x   ascii")
+    assert "? help" in app.status_text(24).plain
+    keys = [s for s in app.status_text(100).spans if s.style.bold]
+    assert keys                                            # keys are bold
+
+
+def test_help_panel_fits_80x24_two_columns_and_one_column_when_narrow():
+    wide = help_text(72).plain.split("\n")
+    assert max(map(len, wide)) <= 80 - 6 and len(wide) <= 24 - 4
+    assert "MOVE" in wide[0] and "VIEW" in wide[0]
+    narrow = help_text(40).plain.split("\n")
+    assert max(map(len, narrow)) <= 32 and not any("MOVE" in l and "VIEW" in l for l in narrow)
+    text = "\n".join(wide)
+    for key in ("shift+↑↓←→", "w a s d", "axis marker", "previous file", "/open <path>", "/info", "q  quit"):
+        assert key in text
+
+
+async def test_help_opens_and_closes_without_drawing(fr):
+    app = Partty("part.stl")
+    async with app.run_test(size=(80, 24)) as pilot:
+        await settle(app, pilot)
+        n = fr.draws
+        await pilot.press("question_mark")
+        await pilot.pause()
+        assert isinstance(app.screen, Panel)
+        await pilot.press("question_mark")
+        await pilot.pause()
+        assert not isinstance(app.screen, Panel)
+        app.run_command("/help")
+        await pilot.pause()
+        assert isinstance(app.screen, Panel)
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not isinstance(app.screen, Panel)
+        await pilot.press("right")                          # keys reach the view again
+        await pilot.pause()
+        assert app.camera.yaw == -30
+        assert fr.draws - n <= 2
+
+
+async def test_slash_lists_matching_commands(fr):
+    app = Partty("part.stl")
+    async with app.run_test(size=(80, 24)) as pilot:
+        await settle(app, pilot)
+        prompt = app.query_one(Prompt)
+        assert prompt.placeholder == "Press / for commands, or drop a file here"
+        listing = app.query_one(CommandList)
+        assert not listing.display
+        await pilot.press("slash")
+        await pilot.pause()
+        assert listing.display and "/open" in str(listing.render()) and "/quit" in str(listing.render())
+        await pilot.press("s")
+        await pilot.pause()
+        shown = str(listing.render())
+        assert "/style" in shown and "ascii color code blocks" in shown and "/open" not in shown
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not listing.display

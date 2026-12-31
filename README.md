@@ -36,8 +36,9 @@ partty respects [`NO_COLOR`](https://no-color.org): the interactive viewer goes 
 | `x` | Show / hide the X/Y/Z axis marker |
 | `r` | Reset view |
 | `[` / `]` | Previous / next part in the folder |
-| `/` | Go to the prompt |
-| `Esc` | Back to the view |
+| `?` | Show / hide the help panel |
+| `/` | Go to the prompt (matching commands are listed as you type) |
+| `Esc` | Back to the view, or close the help panel |
 | `q` | Quit |
 
 ## Commands
