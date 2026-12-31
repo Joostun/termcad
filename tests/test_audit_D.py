@@ -510,3 +510,75 @@ def test_fit_file_limit_updates_triangles_per_copy(tmp_path, monkeypatch):
     for n in full.tree:
         per = int(re.search(r"\((\d+) triangles per copy\)", n.details["geometry"]).group(1))
         assert per == sizes[n.name.split("-")[0]] < BIG and n.tris[1] - n.tris[0] == per * n.count
+
+
+# ---------------------------------------------------------------- review round 1: absolute caps in swtess.decode
+
+def chain(size: int, pad: int) -> bytes:
+    """Units of an int strip array [3] then a float-xyz header claiming 3 vertices (the next unit's bytes)."""
+    unit = struct.pack("<4i", 4, 8, 2, 1) + struct.pack("<i", 3) + struct.pack("<4i", 12, 100, 2, 3) + bytes(pad)
+    return unit * (size // len(unit)) + bytes(64)
+
+
+@pytest.mark.parametrize("pad", [0, 8])          # before: 0.63 s and 0.55 s
+def test_chain_of_tiny_faces_is_fast(pad):
+    t = time.perf_counter()
+    try:
+        tris, skipped = swtess.decode(chain(SIZE, pad))
+        assert skipped == 0 and len(tris) == 0                 # the claimed vertices are all zero: degenerate
+    except ValueError as e:
+        assert "overlap" in str(e)
+    assert time.perf_counter() - t < 0.5
+
+
+def test_big_chain_hits_the_array_cap_quickly():
+    t = time.perf_counter()                                    # 24 MB: before, 5.6 s and over 600 MB
+    with pytest.raises(ValueError, match="more than 400,000 arrays"):
+        swtess.decode(chain(24_000_000, 8))
+    assert time.perf_counter() - t < 1.0
+
+
+def test_caps_do_not_depend_on_record_size(monkeypatch):
+    monkeypatch.setattr(swtess, "MAX_WORK_BYTES", 1 << 20)     # the absolute work cap wins over 4x the size
+    blob = overlapping_headers(100_000) + bytes(8_000_000)
+    with pytest.raises(ValueError, match="overlap"):
+        swtess.decode(blob)
+    monkeypatch.setattr(swtess, "MAX_TRIS", 1000)
+    one = (struct.pack("<4i", 4, 8, 2, 1) + struct.pack("<i", 3) + struct.pack("<4i", 12, 100, 2, 3)
+           + np.array([[0, 0, 0], [.01, 0, 0], [0, .01, 0]], "<f4").tobytes())
+    with pytest.raises(ValueError, match="more than 1,000 triangles"):
+        swtess.decode(one * 1001)
+
+
+def test_batches_match_face_by_face_decoding(monkeypatch):
+    """Faces of several sizes, strips, odd alignments, damaged and degenerate faces and normals, decoded with
+    tiny batches and with one batch, give the same triangles as decoding each face on its own."""
+    rng = np.random.default_rng(3)
+
+    def f3(p):
+        p = np.asarray(p, np.float32)
+        return struct.pack("<4i", 12, 100, 2, len(p)) + p.tobytes()
+
+    def ints(v):
+        return struct.pack("<4i", 4, 8, 2, len(v)) + np.asarray(v, "<i4").tobytes()
+
+    faces, blob = [], b""
+    for k in range(60):
+        ls = [int(x) for x in rng.integers(3, 9, rng.integers(1, 4))]
+        pos = rng.random((sum(ls), 3)) * 0.05
+        if k % 13 == 0:
+            pos[0, 1] = np.nan                                   # damaged: not drawn, not counted
+        if k % 17 == 0:
+            pos[:] = pos[:1]                                     # degenerate: dropped
+        nrm = rng.normal(size=pos.shape)
+        nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)
+        piece = ints(ls) + bytes(int(rng.integers(0, 4))) + f3(pos) + f3(nrm) + bytes(int(rng.integers(0, 7)))
+        faces.append(piece)
+        blob += piece
+    blob += ints([5]) + f3(rng.random((4, 3)))                   # no matching strips: skipped
+    want = [swtess.decode(f)[0] for f in faces]
+    want = np.concatenate([w for w in want if len(w)])
+    for chunk in (1, 7, 1 << 20):
+        monkeypatch.setattr(swtess, "CHUNK", chunk)
+        got, skipped = swtess.decode(blob)
+        assert skipped == 1 and got.dtype == np.float64 and np.array_equal(got, want)
