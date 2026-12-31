@@ -310,3 +310,15 @@ def test_copies_in_different_configurations_are_separate_rows():
     assert [r.label() for r in rows] == ["Bolt-0", "Bolt x2"]       # placement alone does not split copies
     assert rows[1].node.details["configuration"] == "M6x80"
     assert "M6x20" in details_text(rows[0]).plain
+
+
+def test_details_list_only_a_few_copies_each_short():
+    base = "A" * 4000
+    rows = group([Node(f"{base}-{i}", kind="component", tris=(0, 1)) for i in range(300)], 0, None)
+    assert len(rows) == 1 and rows[0].count == 300
+    text = details_text(rows[0]).plain
+    assert len(text) < 6000, len(text)                       # was 300 x 4000 characters
+    assert "and 280 more" in text
+    big = Node("n", details={f"k{i}" + "K" * 5000: "V" * 100_000 for i in range(500)})
+    text = details_text(group([big], 0, None)[0]).plain
+    assert len(text) < 40 * 800 and "and 460 more details" in text
