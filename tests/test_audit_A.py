@@ -8,14 +8,13 @@ import threading
 import time
 from pathlib import Path
 
-import numpy as np
 import psutil
 import pytest
 
 from termcad import cli, sandbox
 from termcad.types import LoadError
 from tests.sandbox_targets_A import EVIL
-from tests.test_mesh import TRI, model, mesh, write_3mf
+from tests.test_mesh import mesh, model, write_3mf
 
 T = "tests.sandbox_targets_A:"
 ROOT = Path(__file__).resolve().parent.parent
