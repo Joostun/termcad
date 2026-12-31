@@ -15,11 +15,17 @@ from partty.types import Frame, LoadError, Model
 
 
 class FakeRender:
-    STYLES = ("ascii", "color", "code", "blocks")
+    STYLES = ("hd", "ascii", "color", "code", "blocks")
+    FIT = 2.0  # fit_zoom's answer: the part fills the view at twice the bounding-sphere zoom
 
     def __init__(self):
         self.draws = 0
+        self.fits = []  # (yaw, pitch, cols, rows, style) for every fit_zoom call
         self.Scene = lambda tris, colors=None: SimpleNamespace(n=len(tris))
+
+    def fit_zoom(self, scene, camera, cols, rows, style):
+        self.fits.append((camera.yaw, camera.pitch, cols, rows, style))
+        return self.FIT
 
     def draw(self, source, camera, cols, rows, style, axes=False):
         self.draws += 1
@@ -107,20 +113,23 @@ async def test_keys(fr):
         for key, (yaw, pitch) in zip("1234567", app_mod.VIEWS.values()):
             await pilot.press(key)
             assert (app.camera.yaw, app.camera.pitch) == (yaw, pitch)
+        assert app.style == "hd"                          # default style is STYLES[0]
         await pilot.press("m")
-        assert app.style == "color"
-        await pilot.press("m", "m", "m")
         assert app.style == "ascii"
+        await pilot.press("m", "m", "m", "m")
+        assert app.style == "hd"
         await pilot.press("plus")
-        assert app.camera.zoom == pytest.approx(1.25)
+        await pilot.pause()
+        assert app.user_zoom == pytest.approx(1.25) and app.camera.zoom == pytest.approx(2.5)
         await pilot.press("minus", "minus")
-        assert app.camera.zoom == pytest.approx(0.8)
+        assert app.user_zoom == pytest.approx(0.8) and app.camera.zoom == pytest.approx(1.6)
         await pilot.press("d", "w")
         assert (app.camera.pan_x, app.camera.pan_y) == pytest.approx((0.05, 0.05))
         await pilot.press("a", "a", "s")
         assert (app.camera.pan_x, app.camera.pan_y) == pytest.approx((-0.05, 0.0))
         await pilot.press("left", "r")
-        assert vars(app.camera) == vars(app_mod.Camera())
+        await pilot.pause()
+        assert vars(app.camera) == vars(app_mod.Camera(zoom=fr.FIT)) and app.user_zoom == 1.0
         await pilot.press("slash")
         prompt = app.query_one(Prompt)
         assert prompt.has_focus and prompt.value == "/"
@@ -269,7 +278,7 @@ async def test_colour_hint_and_accent_errors(fr, monkeypatch):
     app = Partty("part.3mf")
     async with app.run_test(size=(100, 30)) as pilot:
         await settle(app, pilot)
-        assert "/style color" in status(app)
+        assert "has colours: shown in hd, color and blocks" in status(app)
         app.run_command("/open bad.stl")
         await settle(app, pilot)
         assert app.error and "damaged" in status(app)
@@ -293,15 +302,15 @@ def test_status_line_hints_and_view(fr):
     app = Partty()
     app.status_text  # bound method works without mounting for pure formatting
     t = app.status_text(100).plain
-    assert t.startswith("←↑↓→ turn   +/- zoom   m style   ? help") and t.endswith("iso   1.0x   ascii")
+    assert t.startswith("←↑↓→ turn   +/- zoom   m style   ? help") and t.endswith("iso   1.0x   hd")
     assert len(t) == 100
     app.camera.yaw = -120
     app.camera.pitch = 15
-    assert app.status_text(100).plain.endswith("yaw -120  pitch 15   1.0x   ascii")
+    assert app.status_text(100).plain.endswith("yaw -120  pitch 15   1.0x   hd")
     app.camera.yaw, app.camera.pitch = 0, 0
     assert "front" in app.status_text(100).plain
     narrow = app.status_text(50).plain                    # hints drop from the right, "? help" stays
-    assert "? help" in narrow and "m style" not in narrow and narrow.endswith("front   1.0x   ascii")
+    assert "? help" in narrow and "m style" not in narrow and narrow.endswith("front   1.0x   hd")
     assert "? help" in app.status_text(24).plain
     keys = [s for s in app.status_text(100).spans if s.style.bold]
     assert keys                                            # keys are bold
@@ -314,7 +323,7 @@ def test_help_panel_fits_80x24_two_columns_and_one_column_when_narrow():
     narrow = help_text(40).plain.split("\n")
     assert max(map(len, narrow)) <= 32 and not any("MOVE" in l and "VIEW" in l for l in narrow)
     text = "\n".join(wide)
-    for key in ("shift+↑↓←→", "w a s d", "axis marker", "previous file", "/open <path>", "/info", "q  quit"):
+    for key in ("shift+↑↓←→", "ctrl+↑↓←→", "w a s d", "axis marker", "previous file", "/open <path>", "/info", "q  quit"):
         assert key in text
 
 
@@ -355,7 +364,7 @@ async def test_slash_lists_matching_commands(fr):
         await pilot.press("s")
         await pilot.pause()
         shown = str(listing.render())
-        assert "/style" in shown and "ascii color code blocks" in shown and "/open" not in shown
+        assert "/style" in shown and "hd ascii color code blocks" in shown and "/open" not in shown
         await pilot.press("escape")
         await pilot.pause()
         assert not listing.display
@@ -409,11 +418,11 @@ async def test_browse_uses_part_on_screen_after_failed_open(fr, tmp_path):
         app.open_path(other / "bad.stl")
         await settle(app, pilot)
         assert app.error and app.current == tmp_path / "a.stl"
-        assert app.camera.zoom == 2                       # failed load changes nothing
+        assert app.user_zoom == 2                         # failed load changes nothing
         await pilot.press("]")
         await settle(app, pilot)
         assert app.model.path == tmp_path / "b.stl"
-        assert app.camera.zoom == 1.0                     # a new part starts fitted
+        assert app.user_zoom == 1.0 and app.camera.zoom == fr.FIT   # a new part starts fitted
 
 
 async def test_ambiguous_path_completion_lists_candidates(fr, tmp_path):
@@ -431,3 +440,99 @@ async def test_ambiguous_path_completion_lists_candidates(fr, tmp_path):
         await pilot.pause()
         shown = str(app.query_one(CommandList).render())
         assert "OrcaA.3mf" in shown and "OrcaB.3mf" in shown and "Other" not in shown
+
+
+async def test_fit_on_load_reset_preset_style_resize_but_never_on_turns(fr):
+    app = Partty("part.stl")
+    async with app.run_test(size=(80, 30)) as pilot:
+        await settle(app, pilot)
+        assert len(fr.fits) == 1 and fr.fits[0][4] == "hd"           # load
+        assert app.camera.zoom == fr.FIT and "1.0x" in status(app)     # shown relative to fit
+        view = app.query_one(View)
+        fr.FIT = 3.0                                                   # what a refit would now return
+        await pilot.press("right", "shift+up", "ctrl+left", "alt+down", "plus", "w")
+        view.on_mouse_down(SimpleNamespace(screen_x=10, screen_y=10))
+        for x in range(11, 30):
+            view.on_mouse_move(SimpleNamespace(screen_x=x, screen_y=10 - (x - 10) // 3, button=1))
+        view.on_mouse_up(SimpleNamespace())
+        await pilot.pause()
+        assert len(fr.fits) == 1                                       # turning never refits
+        assert app.camera.zoom == pytest.approx(2.0 * 1.25)            # so the scale stays put
+        assert "1.25x" in status(app)
+        for key, count in (("1", 2), ("m", 3), ("r", 4)):
+            await pilot.press(key)
+            await pilot.pause()
+            assert len(fr.fits) == count, key
+        assert fr.fits[2][4] == "ascii"                                # fitted for the new style
+        assert app.camera.zoom == 3.0 and app.user_zoom == 1.0         # reset keeps the fit, drops user zoom
+        await pilot.press("plus")
+        app.run_command("/view top")
+        await pilot.pause()
+        assert len(fr.fits) == 5 and fr.fits[-1][:2] == (0, 90)         # fitted at the new view
+        assert app.camera.zoom == pytest.approx(3.0 * 1.25)             # user zoom survives a refit
+        app.camera.pan_x = 0.1
+        await pilot.resize_terminal(100, 40)
+        await settle(app, pilot)
+        assert len(fr.fits) == 6 and fr.fits[-1][2:4] == (100, app.query_one(View).size.height)
+        assert app.camera.pan_x == 0.1                                  # a resize refit keeps the pan
+
+
+async def test_flat_preview_fit_stays_one(fr):
+    app = Partty("flat.sldprt")
+    async with app.run_test(size=(80, 30)) as pilot:
+        await settle(app, pilot)
+        assert fr.fits == [] and app.camera.zoom == 1.0
+        await pilot.press("plus")
+        assert app.camera.zoom == pytest.approx(1.25)
+
+
+async def test_drag_is_pure_function_of_distance_and_returns_exactly(fr):
+    app = Partty("part.stl")
+    async with app.run_test(size=(80, 30)) as pilot:
+        await settle(app, pilot)
+        view, c = app.query_one(View), app.camera
+        start = (c.yaw, c.pitch)
+        view.on_mouse_down(SimpleNamespace(screen_x=20, screen_y=10))
+        mv = lambda x, y: view.on_mouse_move(SimpleNamespace(screen_x=x, screen_y=y, button=1))
+        mv(21, 10)
+        assert (c.yaw, c.pitch) == (start[0] + 1.5, start[1])          # 1.5 degrees per column
+        mv(20, 9)
+        assert (c.yaw, c.pitch) == (start[0], start[1] + 3)            # 3 degrees per row: twice a column
+        path = [(20 + i * 0.1, 10 - i * 0.07) for i in range(1, 80)]   # fractional, wandering, out ...
+        path += [(27.9 - i * 0.37, 4.47 + i * 0.29) for i in range(1, 15)] + [(50, 30), (3, -2)]
+        for x, y in path + path[::-1] + [(20, 10)]:                    # ... and back
+            mv(x, y)
+        assert (c.yaw, c.pitch) == start and app.view_name() == "iso"
+        view.on_mouse_up(SimpleNamespace())
+        for _ in range(37):                                             # many tiny turns: no float creep
+            await pilot.press("ctrl+right", "alt+up")
+        for _ in range(37):
+            await pilot.press("ctrl+left", "alt+down")
+        assert (c.yaw, c.pitch) == start and "iso" in status(app)
+        await pilot.press("ctrl+right")
+        assert c.yaw == start[0] + 1                                    # fine turn is 1 degree
+
+
+async def test_one_input_one_frame_including_refits(fr):
+    app = Partty("part.stl")
+    async with app.run_test(size=(80, 30)) as pilot:
+        await settle(app, pilot)
+        view = app.query_one(View)
+        for key in ("right", "ctrl+right", "shift+left", "plus", "1", "m", "r", "x"):
+            n = fr.draws
+            await pilot.press(key)
+            await pilot.pause()
+            assert fr.draws - n == 1, key
+        n = fr.draws
+        view.on_mouse_down(SimpleNamespace(screen_x=5, screen_y=5))
+        for x in range(6, 40):                                          # a burst of drag events
+            view.on_mouse_move(SimpleNamespace(screen_x=x, screen_y=5, button=1))
+        await pilot.pause()
+        await pilot.pause()
+        assert fr.draws - n == 1
+        n = fr.draws
+        view.on_mouse_move(SimpleNamespace(screen_x=39, screen_y=5, button=1))   # no movement: no frame
+        await pilot.pause()
+        assert fr.draws == n
+        await pilot.pause(0.5)
+        assert fr.draws == n

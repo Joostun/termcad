@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+from partty import render
 from partty.render import STYLES, Scene, draw
 from partty.types import Camera
 
@@ -37,6 +38,13 @@ def levels(scene, cam, cols=81, rows=41):
     return np.vectorize(lut.__getitem__)(chars)
 
 
+def shades(scene, cam, cols=81, rows=41):
+    """Shading of every pixel (4x2 per cell) as a ramp index, -1 = empty: the antialiasing and dither of
+    the ascii characters left out, so a flat face reads as exactly one value."""
+    shade = render._raster(scene, cam, cols * render.SUB_X, rows * render.SUB_Y).shade
+    return np.where(np.isnan(shade), -1, np.rint(np.nan_to_num(shade) * (len(RAMP) - 1))).astype(int)
+
+
 def solid_spans(mask):
     """True if every row and column of the mask is one unbroken run (convex silhouette, no cracks)."""
     for m in (mask, mask.T):
@@ -48,15 +56,25 @@ def solid_spans(mask):
 
 
 def test_cube_iso_three_uniform_distinct_faces_no_holes():
-    s = levels(Scene(box()), Camera(), 80, 40)
+    s = shades(Scene(box()), Camera(), 80, 40)
     vals, counts = np.unique(s[s >= 0], return_counts=True)
     assert len(vals) == 3                                  # exactly three shades: uniform faces
     assert vals.max() - vals.min() >= 4 and np.diff(vals).min() >= 2   # clearly distinguishable
-    assert solid_spans(s >= 0)
+    assert solid_spans(s >= 0) and solid_spans(levels(Scene(box()), Camera(), 80, 40) >= 0)
+    for style in STYLES:                                   # every style shows the same solid outline
+        assert solid_spans(draw(Scene(box()), Camera(), 80, 40, style).chars != " ") or style == "hd"
+
+
+def test_ascii_faces_mostly_one_character():
+    """Antialiased edges and a light dither near ramp boundaries, but each face reads as one shade
+    (or two neighbouring ramp characters when its shade sits near a boundary)."""
+    s = levels(Scene(box()), Camera(), 80, 40)
+    vals, counts = np.unique(s[s >= 0], return_counts=True)
+    assert np.sort(counts)[-6:].sum() > 0.93 * counts.sum()
 
 
 def test_cube_iso_shows_front_right_top():
-    s = levels(Scene(box()), Camera(), 80, 40)
+    s = shades(Scene(box()), Camera(), 80, 40)
     rows, cols = np.indices(s.shape)
     centre = lambda v: (rows[s == v].mean(), cols[s == v].mean())
     v = np.unique(s[s >= 0])
@@ -64,7 +82,7 @@ def test_cube_iso_shows_front_right_top():
     others = sorted(set(v) - {top}, key=lambda x: centre(x)[1])
     left, right = others                                   # front face on screen left, +X face on the right
     assert top == v.max()                                  # light from above: top brightest
-    assert centre(right)[1] > 40 > centre(left)[1]
+    assert centre(right)[1] > s.shape[1] / 2 > centre(left)[1]
 
 
 def test_torus_top_view_has_hole_and_unbroken_ring():
@@ -99,13 +117,13 @@ VIEWS = {"front": (0, 0), "left": (90, 0), "right": (-90, 0), "back": (180, 0), 
 def test_named_views(side):
     yaw, pitch = VIEWS[side]
     for plate, (lo, hi) in PLATES.items():
-        s = levels(Scene(np.concatenate([octahedron(), box(lo, hi)])), Camera(yaw=yaw, pitch=pitch))
-        shades = len(np.unique(s[s >= 0]))
+        s = shades(Scene(np.concatenate([octahedron(), box(lo, hi)])), Camera(yaw=yaw, pitch=pitch))
+        n = len(np.unique(s[s >= 0]))
         if plate == side:
-            assert shades == 1, plate
+            assert n == 1, plate
         elif plate == {"front": "back", "back": "front", "left": "right", "right": "left",
                        "top": "bottom", "bottom": "top"}[side]:
-            assert shades > 1, plate
+            assert n > 1, plate
 
 
 def weighted_end(axis, sign):
@@ -155,9 +173,9 @@ def test_bounding_sphere_never_clips(style):
             assert (big[10:30, 30:90] == small).all()
 
 
-def test_decimation_keeps_about_150k():
+def test_decimation_keeps_about_max_tris():
     scene = Scene(torus(1000, 500))                        # 1M triangles
-    assert 100_000 <= scene.n <= 155_000
+    assert 0.66 * render.MAX_TRIS <= scene.n <= 1.03 * render.MAX_TRIS
     s = levels(scene, Camera(yaw=0, pitch=90), 80, 40) >= 0
     assert not s[18:22, 36:44].any() and s[(np.indices(s.shape)[0] == 20)].sum() > 20
 
@@ -208,14 +226,17 @@ def test_flat_image():
     assert (b.fg[b.chars == " "] == 0).all()
 
 
-def test_code_style_flows_through_filled_cells_only():
+def test_code_style_characters_anchored_to_the_screen():
     f = draw(Scene(torus()), Camera(yaw=0, pitch=90), 80, 40, "code")
     filled = f.chars != " "
     assert not filled[18:22, 36:44].any()                  # hole stays empty
-    text = "".join(f.chars[filled])
-    from partty.render import _source
-    src = "".join(_source()[0])
-    assert text == src[:len(text)] and "import" in text      # partty's own source, in order, no whitespace
+    src = render._source()[0]
+    k = np.arange(80 * 40).reshape(40, 80) % len(src)      # cell (r, c) always shows source char r*cols+c
+    assert (f.chars[filled] == src[k][filled]).all()
+    assert "import" in "".join(src[:3000])                  # partty's own source, in order, no whitespace
+    turned = draw(Scene(torus()), Camera(yaw=3, pitch=87), 80, 40, "code")
+    both = filled & (turned.chars != " ")
+    assert (turned.chars[both] == f.chars[both]).all()     # a turn never shifts characters
     assert len(np.unique(f.fg[filled].reshape(-1, 3), axis=0)) > 5   # syntax colours * shading
     assert (f.fg[~filled] == 0).all()
 
@@ -229,7 +250,7 @@ def test_blocks_half_blocks():
 
 
 def test_decimation_keeps_shading_smooth():
-    t = torus(600, 300)                                   # 360k triangles, decimated to ~150k
+    t = torus(800, 400)                                   # 640k triangles, decimated to about MAX_TRIS
     full_scene = Scene(t[:0])
     import partty.render as r
     keep, r.MAX_TRIS = r.MAX_TRIS, 10**9
@@ -276,3 +297,121 @@ def test_color_style_tints_and_stays_readable():
     assert (px[:, 0] > px[:, 1]).all()
     assert draw(Scene(t), Camera(), 60, 24, "color").fg is None   # no colours: plain
     assert draw(Scene(t, np.zeros((len(t), 3), np.uint8)), Camera(), 60, 24, "ascii").fg is None
+
+
+# ---------------------------------------------------------------- hd (braille) and fit_zoom
+
+def dots(frame):
+    """(4*rows, 2*cols) bool grid of the braille dots in an hd frame."""
+    code = np.vectorize(lambda ch: 0 if ch == " " else ord(ch) - 0x2800)(frame.chars)
+    rows, cols = code.shape
+    out = np.zeros((rows, 4, cols, 2), bool)
+    for (r, c), bit in np.ndenumerate(render.BRAILLE_BIT):
+        out[:, r, :, c] = (code & bit) > 0
+    return out.reshape(4 * rows, 2 * cols)
+
+
+def test_hd_is_the_default_and_uses_braille():
+    assert STYLES[0] == "hd"
+    f = draw(Scene(torus()), Camera(), 80, 30)
+    codes = np.array([ord(c) for c in f.chars.ravel()])
+    assert ((codes == 32) | ((codes > 0x2800) & (codes <= 0x28FF))).all()   # blank is " ", never U+2800
+    assert (codes > 0x2800).sum() > 300 and f.fg is None                     # uncoloured: terminal default
+    assert draw(Scene(np.zeros((0, 3, 3))), Camera(), 20, 10, "hd").chars.tolist() == [[" "] * 20] * 10
+
+
+def test_hd_outline_is_solid_and_shading_is_dot_density():
+    scene = Scene(box())
+    f = draw(scene, Camera(), 60, 20, "hd")
+    d = dots(f)
+    px = render._raster(scene, Camera(), 120, 80)
+    filled = px.tri >= 0
+    assert not (d & ~filled).any()                         # dots only on the part
+    inner = np.zeros_like(filled)
+    inner[1:-1, 1:-1] = filled[:-2, 1:-1] & filled[2:, 1:-1] & filled[1:-1, :-2] & filled[1:-1, 2:]
+    assert d[filled & ~inner].all()                        # every silhouette pixel is a dot
+    s = shades(scene, Camera(), 60, 20)
+    lo, hi = s[s >= 0].min(), s[s >= 0].max()
+    dark, bright = d[(s == lo) & inner].mean(), d[(s == hi) & inner].mean()
+    assert 0.1 < dark < bright < 0.95                      # darker faces get fewer dots, none is solid
+
+
+def test_hd_draws_creases():
+    """The cube's three visible faces meet in a Y of crease lines inside the outline; flat faces don't."""
+    scene = Scene(box())
+    px = render._raster(scene, Camera(), 120, 80)
+    edge = render._edges(px)
+    filled = px.tri >= 0
+    inner = np.zeros_like(filled)
+    inner[1:-1, 1:-1] = filled[:-2, 1:-1] & filled[2:, 1:-1] & filled[1:-1, :-2] & filled[1:-1, 2:]
+    face = np.where(filled, np.argmax(np.abs(scene.normals[px.tri]), -1), -1)   # 0/1/2: which axis faces
+    border = np.zeros_like(filled)                         # pixels next to a pixel of another face
+    border[:, :-1] |= inner[:, :-1] & (face[:, :-1] != face[:, 1:])
+    border[:, 1:] |= inner[:, 1:] & (face[:, 1:] != face[:, :-1])
+    border[:-1] |= inner[:-1] & (face[:-1] != face[1:])
+    border[1:] |= inner[1:] & (face[1:] != face[:-1])
+    crease = edge & inner
+    assert crease.sum() > 60                               # three lines of dots inside the outline
+    assert (crease <= border).all()                        # ... exactly where faces meet,
+    assert crease.sum() >= 0.45 * border.sum()             # ... along all of it (one side of each pair)
+
+
+def test_hd_colours_cells_by_part_colour():
+    t = box()
+    red = draw(Scene(t, np.tile([[200, 30, 30]], (len(t), 1)).astype(np.uint8)), Camera(), 60, 24, "hd")
+    on = red.chars != " "
+    px = red.fg[on].astype(int)
+    assert (px[:, 0] > px[:, 1]).all() and (px @ [0.299, 0.587, 0.114]).min() > 60
+    assert (red.fg[~on] == 0).all()
+    black = draw(Scene(t, np.zeros((len(t), 3), np.uint8)), Camera(), 60, 24, "hd")
+    assert (black.fg[black.chars != " "] @ np.array([0.299, 0.587, 0.114])).min() > 60   # readable
+
+
+def test_hd_flat_image():
+    img = np.full((20, 40), np.nan)
+    img[5:15, 10:30] = np.linspace(0.2, 1, 20)
+    d = dots(draw(img, Camera(), 80, 20, "hd"))
+    assert d.any() and not d[:20].any()                    # dots only where the image is
+    assert d[:, 80:120].mean() > d[:, 40:80].mean() > 0    # brighter to the right
+
+
+def test_fit_zoom_fills_the_tighter_dimension():
+    long_part = Scene(np.concatenate([box((0, 0, 0), (4, 1, 1)), box((3, 0, 0), (4, 1, 2.5))]))
+    for cam in (Camera(), Camera(yaw=0, pitch=0), Camera(yaw=90, pitch=10), Camera(yaw=20, pitch=89)):
+        for cols, rows in ((120, 40), (60, 40), (40, 40)):
+            z = render.fit_zoom(long_part, cam, cols, rows, "hd")
+            cam.zoom = z
+            for style in ("hd", "ascii"):
+                on = draw(long_part, cam, cols, rows, style).chars != " "
+                r, c = np.flatnonzero(on.any(1)) + 0.5, np.flatnonzero(on.any(0)) + 0.5
+                # Reach from the pivot (view centre), as a fraction of the half view; the tighter
+                # dimension is the one that reaches further.
+                reach = max(np.abs(r - rows / 2).max() / (rows / 2), np.abs(c - cols / 2).max() / (cols / 2))
+                assert 0.9 <= reach <= 0.98, (cam, cols, rows, style, reach)
+                assert not (on[0].any() or on[-1].any() or on[:, 0].any() or on[:, -1].any())
+            cam.zoom = 1.0
+    assert render.fit_zoom(long_part, Camera(), 120, 40, "ascii") > 1.2       # larger than the old fit
+
+
+def test_fit_zoom_keeps_pan_and_pivot():
+    scene = Scene(box((0, 0, 0), (3, 1, 1)))
+    cam = Camera(yaw=30, pitch=20, pan_x=0.1)
+    z = render.fit_zoom(scene, cam, 100, 40, "hd")
+    assert cam.pan_x == 0.1 and cam.zoom == 1.0            # pure function, camera untouched
+    centre = lambda cam: np.argwhere(draw(scene, cam, 100, 40, "ascii").chars != " ").mean(0)
+    a = centre(Camera(yaw=30, pitch=20, zoom=z))
+    b = centre(Camera(yaw=31, pitch=20, zoom=z))
+    assert np.abs(a - (19.5, 49.5)).max() < 1.5 and np.abs(a - b).max() < 0.5   # centred, no drift
+
+
+def test_fit_zoom_edge_cases():
+    assert render.fit_zoom(np.full((4, 6), 0.5), Camera(), 80, 24, "hd") == 1.0
+    assert render.fit_zoom(Scene(np.zeros((0, 3, 3))), Camera(), 80, 24, "hd") == 1.0
+    for cols, rows in ((0, 0), (0, 10), (10, 0), (-3, 5)):
+        assert render.fit_zoom(Scene(box()), Camera(), cols, rows, "hd") == 1.0
+    flat = Scene([[[0, 0, 0], [1, 0, 0], [0, 1, 0]]])     # seen edge-on from the front: zero height
+    z = render.fit_zoom(flat, Camera(yaw=0, pitch=0), 80, 24, "hd")
+    assert np.isfinite(z) and z > 0
+    for style in STYLES:
+        assert render.fit_zoom(Scene(box()), Camera(), 80, 24, style) == pytest.approx(
+            render.fit_zoom(Scene(box()), Camera(), 80, 24, "hd"))

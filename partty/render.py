@@ -1,4 +1,11 @@
-"""Vectorised orthographic scanline renderer: triangles or a flat image -> Frame of characters."""
+"""Vectorised orthographic scanline renderer: triangles or a flat image -> Frame of characters.
+
+Pixels are square: SUB_X x SUB_Y = 2 x 4 per terminal cell (a cell is about twice as tall as wide). "hd"
+turns each pixel into one braille dot; ascii/color/code average a cell's 8 pixels (antialiased edges,
+smooth shading); blocks uses one pixel per half block. Shading is Gouraud with crease-aware corner
+normals, so a small turn changes shading smoothly instead of flipping whole facets between ramp levels,
+and every dither is anchored to the screen so its pattern never crawls with the part.
+"""
 from __future__ import annotations
 
 import keyword
@@ -11,14 +18,21 @@ import numpy as np
 from .axes import AXES_MIN, draw_axes
 from .types import Camera, Frame
 
-STYLES = ("ascii", "color", "code", "blocks")
+STYLES = ("hd", "ascii", "color", "code", "blocks")
 RAMP = np.array(list(".,-~:;=!*#$@"))
-MAX_TRIS = 150_000
+MAX_TRIS = 400_000
+CELL_ASPECT = 2.0      # terminal cell height / width
+SUB_X, SUB_Y = 2, 4    # pixels per cell; pixel aspect = CELL_ASPECT * SUB_X / SUB_Y = 1
 AMBIENT = 0.25
 MIN_LUM = 110.0        # darkest base colour; with TINT_FLOOR shading keeps colours above ~70
 TINT_FLOOR = 0.6      # colour styles scale by TINT_FLOOR + (1 - TINT_FLOOR) * shade
 # Light fixed to the camera, in view space (x right, y away from viewer, z up): upper left, toward viewer.
 LIGHT = np.array([-0.5, -0.6, 0.8]) / np.linalg.norm([-0.5, -0.6, 0.8])
+GRAZE = 0.25           # |n . view| below this fades the side-light term, so near edge-on flips don't jump
+SMOOTH_COS = np.cos(np.radians(35))   # corners whose faces bend less than this share a smooth normal
+CREASE_COS = np.cos(np.radians(40))   # hd draws an edge where neighbouring faces bend more than this
+EDGE_DEPTH = 2.0       # hd draws an edge where depth jumps by more than this many pixels
+FIT = 0.94             # fit_zoom fills this fraction of the view's tighter dimension
 BLOCK_RGB = np.array([205, 215, 235], float)            # light grey with a cool tint
 PALETTE = {                                             # syntax colours for "code" style
     "ident": (139, 233, 253), "punct": (255, 184, 108), "digit": (189, 147, 249),
@@ -26,8 +40,29 @@ PALETTE = {                                             # syntax colours for "co
 }
 
 
+def _bayer(n):
+    """n x n ordered-dither thresholds in (0, 1)."""
+    m = np.zeros((1, 1), int)
+    while len(m) < n:
+        m = np.block([[4 * m, 4 * m + 2], [4 * m + 3, 4 * m + 1]])
+    return (m + 0.5) / m.size
+
+
+# Ordered dither, anchored to the screen (index by absolute pixel / cell position, never by the part), so a
+# small change in shade flips a few scattered dots or cells instead of a whole face at once.
+BAYER_PX = _bayer(8)       # hd: per pixel; one level step flips 1 dot in 64 (one cell in 8)
+BAYER_CELL = _bayer(4)     # ascii/color: per cell, between the two nearest ramp characters
+DITHER = 0.5               # ramp dither amplitude, in ramp steps
+# Braille bit of the dot at (row, col) inside a cell's 4x2 pixels.
+BRAILLE_BIT = np.array([[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]])
+BRAILLE = np.array([" "] + [chr(0x2800 + i) for i in range(1, 256)])   # no dots -> blank, never U+2800
+BLOCK_SUB = 1               # blocks: pixels per half block, each way (square pixels either way)
+HD_DENSITY = (0.12, 0.80)   # dot density for the darkest / brightest shade; edges are solid
+
+
 class Scene:
-    """Triangles centred on the bbox centre, scaled into the unit bounding sphere, with unit face normals."""
+    """Triangles centred on the bbox centre, scaled into the unit bounding sphere, with unit face normals
+    and per-corner normals (smoothed across gentle bends, the face normal across creases)."""
 
     def __init__(self, tris, colors=None):
         v = np.asarray(tris, dtype=np.float64).reshape(-1, 3, 3)
@@ -50,6 +85,58 @@ class Scene:
         self.normals = n[good] / length[good, None]
         self.colors = None if c is None else _readable(c[good])  # (n, 3) float, never near black
         self.n = len(self.v)
+        self.xyz = np.ascontiguousarray(self.v.transpose(2, 0, 1))   # (3, n, 3): x, y, z of each corner
+        self.corner_normals, self.points = _corner_normals(self.v, self.normals, length[good])
+
+
+def _mix(x):
+    """splitmix64 finaliser on a uint64 array (wrapping arithmetic)."""
+    x = x ^ (x >> np.uint64(30))
+    x = x * np.uint64(0xBF58476D1CE4E5B9)
+    x = x ^ (x >> np.uint64(27))
+    x = x * np.uint64(0x94D049BB133111EB)
+    return x ^ (x >> np.uint64(31))
+
+
+def _corner_normals(v, fn, weight):
+    """(n, 3, 3) unit normal per triangle corner, on the same side as its face normal, and the unique
+    vertices. Corners are welded by exact position; the vertex normal is the area-weighted mean of its
+    faces (each first turned to agree with the others, as winding is often inconsistent); a corner whose
+    face bends more than SMOOTH_COS away from that keeps the face normal, so boxes stay flat-shaded."""
+    if len(v) == 0:
+        return np.zeros((0, 3, 3)), np.zeros((0, 3))
+    flat = v.reshape(-1, 3) + 0.0                         # + 0.0 turns -0.0 into 0.0 before hashing
+    bits = np.ascontiguousarray(flat).view(np.uint64)
+    key = _mix(_mix(_mix(bits[:, 0]) + bits[:, 1]) + bits[:, 2])   # 64-bit hash; collisions ~n^2/2^65
+    _, first, vid = np.unique(key, return_index=True, return_inverse=True)
+    fc = np.repeat(fn, 3, axis=0)                         # face normal per corner
+    w = np.repeat(weight, 3)
+    cn = fc.copy()
+    # Pair every corner with every corner at the same vertex (sorted by vertex, so a vertex's corners are
+    # contiguous) and sum the area-weighted normals of the faces that bend less than SMOOTH_COS from it,
+    # turned to its side. Vertices with very many faces (big fans) keep face normals; chunks bound memory.
+    order = np.argsort(vid, kind="stable")
+    deg = np.bincount(vid)
+    start = np.cumsum(deg) - deg
+    cdeg = deg[vid[order]]
+    cstart = start[vid[order]]
+    ok = np.flatnonzero((cdeg > 1) & (cdeg <= 96))
+    acc = np.zeros_like(fc)
+    bounds = np.searchsorted(np.cumsum(cdeg[ok]), np.arange(1, 1 + (cdeg[ok].sum() >> 21)) << 21)
+    for part in np.split(ok, bounds):
+        if len(part) == 0:
+            continue
+        own, k = _expand(cdeg[part])
+        i, j = order[part[own]], order[cstart[part[own]] + k]
+        dot = (fc[i] * fc[j]).sum(1)
+        use = np.abs(dot) >= SMOOTH_COS
+        contrib = fc[j[use]] * (np.sign(dot[use]) * w[j[use]])[:, None]
+        for axis in range(3):
+            acc[:, axis] += np.bincount(i[use], contrib[:, axis], len(fc))
+    length = np.linalg.norm(acc, axis=1)
+    good = length > 1e-12
+    cn[good] = acc[good] / length[good, None]
+    return cn.reshape(-1, 3, 3), flat[first]
 
 
 def _decimate(v, target):
@@ -107,10 +194,31 @@ def _readable(rgb):
 
 
 def _rotation(yaw, pitch):
-    a, b = np.radians(yaw), np.radians(pitch)
+    a, b = np.radians(yaw % 360), np.radians(pitch % 360)   # a full turn gives the identical matrix
     rz = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]])
     rx = np.array([[1, 0, 0], [0, np.cos(b), -np.sin(b)], [0, np.sin(b), np.cos(b)]])
     return rx @ rz
+
+
+def _scale(cam, w, h):
+    """Pixels per model unit: the unit bounding sphere's diameter fits the view at zoom 1."""
+    return cam.zoom * min(w, h) / 2
+
+
+def fit_zoom(scene, camera: Camera, cols: int, rows: int, style: str = "hd") -> float:
+    """Zoom at which the part's outline, seen from `camera`, fills FIT of the view's tighter dimension.
+
+    The pivot stays at the scene centre (pan is not touched), so the extent is measured symmetrically
+    about it and the part never clips while it turns about that point at this camera. Images, empty
+    scenes and empty views give 1.0. `style` is accepted for the contract; all styles share one grid."""
+    if not isinstance(scene, Scene) or scene.n == 0 or int(cols) <= 0 or int(rows) <= 0:
+        return 1.0
+    w, h = int(cols) * SUB_X, int(rows) * SUB_Y
+    p = scene.points @ _rotation(camera.yaw, camera.pitch).T
+    ex, ez = np.abs(p[:, 0]).max(), np.abs(p[:, 2]).max()
+    s1 = min(w, h) / 2
+    fits = [FIT * half / (e * s1) for e, half in ((ex, w / 2), (ez, h / 2)) if e > 1e-9]
+    return float(min(min(fits), 1e4)) if fits else 1.0
 
 
 def _expand(counts):
@@ -129,18 +237,47 @@ def _mx(a):
     return np.maximum(np.maximum(a[:, 0], a[:, 1]), a[:, 2])
 
 
-def _raster(scene, cam, w, h, aspect):
-    """Return (h, w) brightness, NaN where empty. `aspect` = pixel height / pixel width."""
-    shade = np.full(h * w, np.nan)
-    tri_of = np.full(h * w, -1, np.int64)
-    if scene.n == 0:
-        return shade.reshape(h, w), tri_of.reshape(h, w)
+def _plane(x, y, f, det):
+    """Coefficients (c, gx, gy) of f = c + gx*x + gy*y through the three corners."""
+    e1x, e1y, e1f = x[:, 1] - x[:, 0], y[:, 1] - y[:, 0], f[:, 1] - f[:, 0]
+    e2x, e2y, e2f = x[:, 2] - x[:, 0], y[:, 2] - y[:, 0], f[:, 2] - f[:, 0]
+    gx = (e1f * e2y - e2f * e1y) / det
+    gy = (e1x * e2f - e2x * e1f) / det
+    return f[:, 0] - gx * x[:, 0] - gy * y[:, 0], gx, gy
+
+
+class _Pixels:
+    """Raster result on the (h, w) pixel grid: shade (NaN = empty), global triangle index (-1 = empty)
+    and, for edge detection, depth and its per-pixel gradients."""
+
+    def __init__(self, h, w):
+        self.shade = np.full((h, w), np.nan)
+        self.tri = np.full((h, w), -1, np.int64)
+        self.depth = self.gx = self.gy = None
+        self.scale = 1.0
+        self.facing = None                                # (n, 3) face normals turned toward the viewer
+
+
+def _raster(scene, cam, w, h):
+    """Rasterise the scene onto an (h, w) grid of square pixels."""
+    out = _Pixels(h, w)
+    if scene.n == 0 or w == 0 or h == 0:
+        return out
     r = _rotation(cam.yaw, cam.pitch)
-    p = (scene.v.reshape(-1, 3) @ r.T).reshape(-1, 3, 3)   # view space
-    s = cam.zoom * min(w, h * aspect) / 2                 # unit sphere diameter fits the view at zoom 1
-    x = p[..., 0] * s + w / 2 + cam.pan_x * w
-    y = h / 2 - cam.pan_y * h - p[..., 2] * (s / aspect)
-    d = -p[..., 1]                                        # bigger = nearer
+    s = _scale(cam, w, h)
+    out.scale = s
+    vx, vy, vz = scene.xyz                                # (n, 3) each; much faster than (n*3, 3) @ r.T
+
+    def view(coef, offset):
+        acc = vx * coef[0]
+        acc += vy * coef[1]
+        acc += vz * coef[2]
+        acc += offset
+        return acc
+
+    x = view(r[0] * s, w / 2 + cam.pan_x * w)            # pixels, right
+    y = view(-r[2] * s, h / 2 - cam.pan_y * h)           # pixels, down
+    d = view(-r[1], 0.0)                                  # bigger = nearer
 
     # Rows whose centres lie in [ymin, ymax); cull triangles that hit no pixel centre or are off-screen.
     ymin, ymax = _mn(y), _mx(y)
@@ -149,68 +286,133 @@ def _raster(scene, cam, w, h, aspect):
     keep = (r1 >= r0) & (_mx(x) > 0) & (_mn(x) < w)
     idx = np.flatnonzero(keep)
     if len(idx) == 0:
-        return shade.reshape(h, w), tri_of.reshape(h, w)
+        return out
     x, y, d, r0, r1 = x[idx], y[idx], d[idx], r0[idx], r1[idx]
 
-    # Edges with endpoints ordered by y, so a shared edge is computed bit-identically by both triangles.
-    a, b = y[:, [0, 1, 2]], y[:, [1, 2, 0]]
-    xa, xb = x[:, [0, 1, 2]], x[:, [1, 2, 0]]
-    swap = a > b
-    ylo, yhi = np.where(swap, b, a), np.where(swap, a, b)
-    x0, x1 = np.where(swap, xb, xa), np.where(swap, xa, xb)
-    dy = yhi - ylo
-    slope = np.where(dy > 0, (x1 - x0) / np.where(dy > 0, dy, 1), 0)
+    # Corners sorted by y (three compare-swaps). Every edge is then evaluated from its upper endpoint,
+    # so an edge shared by two triangles gives bit-identical x in both: no cracks, no double cover.
+    ya, yb, yz = y[:, 0], y[:, 1], y[:, 2]
+    xa, xb, xz = x[:, 0], x[:, 1], x[:, 2]
+    for (p, q) in ((0, 1), (1, 2), (0, 1)):
+        ys, xs = (ya, yb, yz), (xa, xb, xz)
+        sw = ys[p] > ys[q]
+        lo_y, hi_y = np.where(sw, ys[q], ys[p]), np.where(sw, ys[p], ys[q])
+        lo_x, hi_x = np.where(sw, xs[q], xs[p]), np.where(sw, xs[p], xs[q])
+        if p == 0:
+            ya, yb, xa, xb = lo_y, hi_y, lo_x, hi_x
+        else:
+            yb, yz, xb, xz = lo_y, hi_y, lo_x, hi_x
 
-    # Depth plane d = c + gx*x + gy*y.
-    e1x, e1y, e1d = x[:, 1] - x[:, 0], y[:, 1] - y[:, 0], d[:, 1] - d[:, 0]
-    e2x, e2y, e2d = x[:, 2] - x[:, 0], y[:, 2] - y[:, 0], d[:, 2] - d[:, 0]
-    det = e1x * e2y - e1y * e2x
+    def slope(x0, y0, x1, y1):
+        dy = y1 - y0
+        return np.where(dy > 0, (x1 - x0) / np.where(dy > 0, dy, 1), 0)
+
+    s_long = slope(xa, ya, xz, yz)
+    # Short edges interleaved per triangle: [2t] = top to middle, [2t + 1] = middle to bottom.
+    ey, ex = np.stack([ya, yb], 1).ravel(), np.stack([xa, xb], 1).ravel()
+    es = np.stack([slope(xa, ya, xb, yb), slope(xb, yb, xz, yz)], 1).ravel()
+
+    det = (x[:, 1] - x[:, 0]) * (y[:, 2] - y[:, 0]) - (y[:, 1] - y[:, 0]) * (x[:, 2] - x[:, 0])
     det = np.where(det == 0, np.inf, det)
-    gx = (e1d * e2y - e2d * e1y) / det
-    gy = (e1x * e2d - e2x * e1d) / det
-    c = d[:, 0] - gx * x[:, 0] - gy * y[:, 0]
+    c, gx, gy = _plane(x, y, d, det)                      # depth plane
 
-    # Expand triangles into rows, find the span [xl, xr) at the row centre.
+    # Expand triangles into rows (row centres in [ymin, ymax)), find the span [xl, xr) at the centre.
     t, k = _expand(r1 - r0 + 1)
     row = r0[t] + k
-    yc = (row + 0.5)[:, None]
-    lo_t, hi_t = ylo[t], yhi[t]
-    cross = (yc >= lo_t) & (yc < hi_t)
-    xs = x0[t] + (yc - lo_t) * slope[t]
-    xl = _mn(np.where(cross, xs, np.inf))
-    xr = _mx(np.where(cross, xs, -np.inf))
-    c0 = np.maximum(np.ceil(xl - 0.5), 0).astype(np.int64)
-    c1 = np.minimum(np.ceil(xr - 0.5) - 1, w - 1).astype(np.int64)
+    yc = row + 0.5
+    x_long = xa[t] + (yc - ya[t]) * s_long[t]
+    e = 2 * t + (yc >= yb[t])
+    x_short = ex[e] + (yc - ey[e]) * es[e]
+    c0 = np.maximum(np.ceil(np.minimum(x_long, x_short) - 0.5), 0).astype(np.int64)
+    c1 = np.minimum(np.ceil(np.maximum(x_long, x_short) - 0.5) - 1, w - 1).astype(np.int64)
+    n = np.maximum(c1 - c0 + 1, 0)
 
     # Expand rows into pixels.
-    u, k = _expand(np.maximum(c1 - c0 + 1, 0))
-    tri, row, col = t[u], row[u], c0[u] + k
-    depth = c[tri] + gx[tri] * (col + 0.5) + gy[tri] * (row + 0.5)
-    depth = np.clip(depth, _mn(d)[tri], _mx(d)[tri])
+    u, k = _expand(n)
+    tri, col = t[u], c0[u] + k
+    pix = row[u] * w + col
+    depth = c[tri] + gx[tri] * (col + 0.5) + gy[tri] * ((pix // w) + 0.5)
 
-    # Z-buffer: pack quantised depth (high 32 bits) and triangle index (low 32) into one int64 key.
-    q = np.clip((depth + 1.0) * 2.0**30, 0, 2**31 - 1).astype(np.int64)
+    # Z-buffer: pack quantised depth (high bits) and local triangle index (low 32) into one int64 key.
+    # Depth is quantised to 2^-22 of the radius, so coplanar overlaps tie and the index decides, stably.
+    q = np.clip((depth + 1.0) * 2.0**22, 0, 2**31 - 1).astype(np.int64)
     zbuf = np.full(h * w, -1, np.int64)
-    np.maximum.at(zbuf, row * w + col, (q << 32) | idx[tri])
-    hit = zbuf >= 0
-    win = zbuf[hit] & 0xFFFFFFFF
+    np.maximum.at(zbuf, pix, (q << 32) | tri)
+    hit = np.flatnonzero(zbuf >= 0)
+    lt = zbuf[hit] & 0xFFFFFFFF                           # local (kept) triangle per hit pixel
+    hc, hr = hit % w + 0.5, hit // w + 0.5
 
-    nrm = scene.normals[win] @ r.T
-    nrm[nrm[:, 1] > 0] *= -1                              # face the viewer (bad winding is common)
-    shade[hit] = AMBIENT + (1 - AMBIENT) * np.maximum(nrm @ LIGHT, 0)
-    tri_of[hit] = win
-    return shade.reshape(h, w), tri_of.reshape(h, w)
+    # Gouraud shading: shade the kept triangles' corners, interpolate with a plane per triangle.
+    mark = np.zeros(len(idx), bool)
+    mark[lt] = True
+    used = np.flatnonzero(mark)
+    inv = (np.cumsum(mark) - 1)[lt]
+    g = idx[used]
+    cn = scene.corner_normals[g].reshape(-1, 3)
+    toward = -r[1]                                        # toward the viewer, in model space
+    lv = -LIGHT[1]                                        # light's component toward the viewer
+    lp = LIGHT @ r - lv * toward                          # the rest of the light, in model space
+    nv = cn @ toward
+    # n turned to face the viewer: |n.v| lv + sign(n.v) n.lp; sign is softened near edge-on.
+    diffuse = np.abs(nv) * lv + np.clip(nv / GRAZE, -1, 1) * (cn @ lp)
+    sh = (AMBIENT + (1 - AMBIENT) * np.maximum(diffuse, 0)).reshape(-1, 3)
+    sc, sgx, sgy = _plane(x[used], y[used], sh, det[used])
+    shade = sc[inv] + sgx[inv] * hc + sgy[inv] * hr
+    out.shade.ravel()[hit] = np.clip(shade, _mn(sh)[inv], _mx(sh)[inv])
+    out.tri.ravel()[hit] = g[inv]
+
+    out.depth = np.zeros((h, w))
+    out.gx, out.gy = np.zeros((h, w)), np.zeros((h, w))
+    out.depth.ravel()[hit] = c[lt] + gx[lt] * hc + gy[lt] * hr
+    out.gx.ravel()[hit], out.gy.ravel()[hit] = gx[lt], gy[lt]
+    fn = scene.normals[g]
+    out.facing = np.zeros((scene.n, 3))
+    out.facing[g] = fn * np.where(fn @ toward < 0, -1.0, 1.0)[:, None]
+    return out
 
 
-def _sample_image(img, cam, w, h, aspect):
-    """Nearest-neighbour map of a flat (ih, iw) image into an (h, w) view with zoom/pan; NaN outside."""
+def _edges(px):
+    """(h, w) mask of outline pixels: filled next to empty (silhouette), or the nearer of two neighbours
+    whose depths don't continue each other's planes (occluding contour) or whose faces bend more than
+    CREASE_COS (crease)."""
+    filled = px.tri >= 0
+    edge = np.zeros_like(filled)
+    edge[:, :-1] |= filled[:, :-1] & ~filled[:, 1:]
+    edge[:, 1:] |= filled[:, 1:] & ~filled[:, :-1]
+    edge[:-1] |= filled[:-1] & ~filled[1:]
+    edge[1:] |= filled[1:] & ~filled[:-1]
+    if px.depth is None:
+        return edge
+    tol = EDGE_DEPTH / px.scale
+    for axis, grad in ((1, px.gx), (0, px.gy)):
+        a = (slice(None), slice(None, -1)) if axis == 1 else (slice(None, -1), slice(None))
+        b = (slice(None), slice(1, None)) if axis == 1 else (slice(1, None), slice(None))
+        ta, tb = px.tri[a], px.tri[b]
+        pair = (ta >= 0) & (tb >= 0) & (ta != tb)
+        ia, ib = np.nonzero(pair)
+        if len(ia) == 0:
+            continue
+        ja, jb = (ia, ib + 1) if axis == 1 else (ia + 1, ib)
+        da, db = px.depth[ia, ib], px.depth[ja, jb]
+        ga, gb = grad[ia, ib], grad[ja, jb]
+        jump = np.minimum(np.abs(db - da - ga), np.abs(da - db + gb)) > tol
+        bend = (px.facing[px.tri[ia, ib]] * px.facing[px.tri[ja, jb]]).sum(1) < CREASE_COS
+        on = jump | bend
+        near_a = da >= db
+        edge[ia[on & near_a], ib[on & near_a]] = True
+        edge[ja[on & ~near_a], jb[on & ~near_a]] = True
+    return edge
+
+
+def _sample_image(img, cam, w, h):
+    """Nearest-neighbour map of a flat (ih, iw) image into an (h, w) view of square pixels; NaN outside."""
     img = np.asarray(img, dtype=np.float64)
     ih, iw = img.shape
     if ih == 0 or iw == 0:
         return np.full((h, w), np.nan)
-    s = cam.zoom * min(w / iw, h * aspect / ih)           # view width-units per image pixel
+    s = cam.zoom * min(w / iw, h / ih)                    # view pixels per image pixel
     ix = np.floor(((np.arange(w) + 0.5) - w / 2 - cam.pan_x * w) / s + iw / 2).astype(np.int64)
-    iy = np.floor(((np.arange(h) + 0.5) - h / 2 + cam.pan_y * h) * aspect / s + ih / 2).astype(np.int64)
+    iy = np.floor(((np.arange(h) + 0.5) - h / 2 + cam.pan_y * h) / s + ih / 2).astype(np.int64)
     okx, oky = (ix >= 0) & (ix < iw), (iy >= 0) & (iy < ih)
     out = img[np.clip(iy, 0, ih - 1)[:, None], np.clip(ix, 0, iw - 1)[None, :]]
     out[~(oky[:, None] & okx[None, :])] = np.nan
@@ -235,53 +437,88 @@ def _source():
     return chars[keep], rgb
 
 
-def _style(shade, style, rows, cols, base=None):
-    """`base`: (h, w, 3) float colour per pixel from the triangles' colours, or None for uncoloured parts."""
+def _cells(a, rows, cols, sy=SUB_Y, sx=SUB_X):
+    """Sum an (rows*sy, cols*sx, ...) pixel array over each block of sy x sx pixels."""
+    return a.reshape(rows, sy, cols, sx, *a.shape[2:]).sum(axis=(1, 3))
+
+
+def _tint(base, lum):
+    return base * (TINT_FLOOR + (1 - TINT_FLOOR) * lum)[..., None]
+
+
+def _style(px, style, rows, cols, colors=None, edge=None):
+    """Turn the pixel grid into a Frame. `colors`: (n, 3) per-triangle colour or None; `edge`: hd outline."""
+    shade = px.shade
     filled = ~np.isnan(shade)
     lum = np.where(filled, shade, 0.0)
+    base = None
+    if colors is not None and px.tri is not None and len(colors):
+        base = np.where(filled[..., None], colors[np.maximum(px.tri, 0)], 0.0)
+    if style == "blocks":                                 # BLOCK_SUB^2 pixels per half block
+        b = BLOCK_SUB
+        count = _cells(filled, 2 * rows, cols, b, b)
+        on = count >= max(1, b * b // 2)
+        rgb = lum[..., None] * BLOCK_RGB if base is None else _tint(base, lum)
+        rgb = _cells(np.where(filled[..., None], rgb, 0.0), 2 * rows, cols, b, b) / np.maximum(count, 1)[..., None]
+        rgb = np.where(on[..., None], np.rint(rgb), 0).astype(np.uint8)
+        top, bot = on[0::2], on[1::2]
+        chars = np.where(top, "▀", np.where(bot, "▄", " ")).astype("<U1")
+        fg = np.where(top[..., None], rgb[0::2], rgb[1::2])
+        bg = np.where(top[..., None], rgb[1::2], 0).astype(np.uint8)
+        return Frame(chars, fg=fg, bg=bg)
+    count = _cells(filled, rows, cols)
+    total = _cells(lum, rows, cols)
+    mean = total / np.maximum(count, 1)                   # mean shade of the covered pixels
+    cbase = None if base is None else _cells(base, rows, cols) / np.maximum(count, 1)[..., None]
+    if style == "hd":
+        density = HD_DENSITY[0] + (HD_DENSITY[1] - HD_DENSITY[0]) * (lum - AMBIENT) / (1 - AMBIENT)
+        threshold = np.tile(BAYER_PX, (rows // 2 + 1, cols // 4 + 1))[:4 * rows, :2 * cols]
+        dots = filled & ((density > threshold) | (edge if edge is not None else False))
+        code = _cells(dots * np.tile(BRAILLE_BIT, (rows, cols)), rows, cols)
+        chars = BRAILLE[code]
+        fg = None
+        if cbase is not None:
+            fg = np.where((code > 0)[..., None], np.rint(_tint(cbase, mean)), 0).astype(np.uint8)
+        return Frame(chars.astype("<U1"), fg=fg)
     if style in ("ascii", "color"):
-        chars = np.where(filled, RAMP[np.clip(np.rint(lum * (len(RAMP) - 1)), 0, len(RAMP) - 1).astype(int)], " ")
-        if style == "ascii" or base is None:
-            return Frame(chars.astype("<U1"))
-        fg = base * (TINT_FLOOR + (1 - TINT_FLOOR) * lum)[..., None]
-        return Frame(chars.astype("<U1"), fg=np.rint(fg).astype(np.uint8))
-    if style == "code":
-        src, rgb = _source()
-        k = (np.cumsum(filled.ravel()) - 1) % len(src)  # k-th filled cell gets the k-th character
-        chars = np.where(filled.ravel(), src[k], " ").reshape(rows, cols)
-        fg = (rgb[k] * lum.ravel()[:, None]).reshape(rows, cols, 3)
-        return Frame(chars.astype("<U1"), fg=np.rint(fg).astype(np.uint8))
-    top, bot = filled[0::2], filled[1::2]
-    if base is None:
-        rgb = np.rint(lum[..., None] * BLOCK_RGB).astype(np.uint8)
-    else:
-        rgb = np.rint(base * (TINT_FLOOR + (1 - TINT_FLOOR) * lum)[..., None]).astype(np.uint8)
-    ctop, cbot = rgb[0::2], rgb[1::2]
-    chars = np.where(top, "▀", np.where(bot, "▄", " ")).astype("<U1")
-    fg = np.where(top[..., None], ctop, cbot)
-    bg = np.where(top[..., None], cbot, 0).astype(np.uint8)
-    return Frame(chars, fg=fg, bg=bg)
+        cov = total / (SUB_X * SUB_Y)                     # coverage-weighted: edges antialias
+        level = cov * (len(RAMP) - 1)
+        t = 0.5 + DITHER * (np.tile(BAYER_CELL, (rows // 4 + 1, cols // 4 + 1))[:rows, :cols] - 0.5)
+        idx = np.clip(np.floor(level) + (level - np.floor(level) > t), 0, len(RAMP) - 1).astype(int)
+        chars = np.where(count > 0, RAMP[idx], " ").astype("<U1")
+        if style == "ascii" or cbase is None:
+            return Frame(chars)
+        fg = np.where((count > 0)[..., None], np.rint(_tint(cbase, mean)), 0).astype(np.uint8)
+        return Frame(chars, fg=fg)
+    # code: characters anchored to the screen cell, so a cell appearing elsewhere moves nothing
+    src, rgb = _source()
+    on = count >= (SUB_X * SUB_Y) // 2
+    k = np.arange(rows * cols) % len(src)
+    chars = np.where(on.ravel(), src[k], " ").reshape(rows, cols)
+    fg = np.where(on.ravel()[:, None], rgb[k] * mean.ravel()[:, None], 0).reshape(rows, cols, 3)
+    return Frame(chars.astype("<U1"), fg=np.rint(fg).astype(np.uint8))
 
 
-def draw(scene_or_image, camera: Camera, cols: int, rows: int, style: str = "ascii", axes: bool = False) -> Frame:
+def draw(scene_or_image, camera: Camera, cols: int, rows: int, style: str = "hd", axes: bool = False) -> Frame:
     """Render a Scene (or a 2-D brightness image, NaN = empty) into a cols x rows Frame.
 
     axes=True adds the X/Y/Z marker for a Scene in views of at least 40x14 (never for a flat image)."""
     if style not in STYLES:
         raise ValueError(f"unknown style {style!r}; choose one of {', '.join(STYLES)}")
     cols, rows = max(int(cols), 0), max(int(rows), 0)
-    h, aspect = (2 * rows, 1.0) if style == "blocks" else (rows, 2.0)
-    base = None
-    if cols == 0 or rows == 0:
-        shade = np.full((h, cols), np.nan)
-    elif isinstance(scene_or_image, Scene):
-        shade, tri_of = _raster(scene_or_image, camera, cols, h, aspect)
+    w, h = (cols * BLOCK_SUB, rows * 2 * BLOCK_SUB) if style == "blocks" else (cols * SUB_X, rows * SUB_Y)
+    colors, edge = None, None
+    if isinstance(scene_or_image, Scene):
+        px = _raster(scene_or_image, camera, w, h)
         colors = scene_or_image.colors
-        if colors is not None and style in ("color", "blocks"):
-            base = colors[np.maximum(tri_of, 0)]
+        if style == "hd":
+            edge = _edges(px)
     else:
-        shade = _sample_image(scene_or_image, camera, cols, h, aspect)
-    frame = _style(shade, style, rows, cols, base)
+        px = _Pixels(h, w)
+        px.tri = None
+        if w and h:
+            px.shade = _sample_image(scene_or_image, camera, w, h)
+    frame = _style(px, style, rows, cols, colors, edge)
     if axes and isinstance(scene_or_image, Scene) and cols >= AXES_MIN[0] and rows >= AXES_MIN[1]:
         frame = draw_axes(frame, camera, style)
     return frame

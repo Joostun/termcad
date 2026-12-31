@@ -2,6 +2,10 @@
 
 The part never moves on its own: input handlers only change the camera and ask for a
 render; at most one render is pending at a time, so a burst of keys draws one frame.
+
+Scale: camera.zoom = fit * user_zoom. `fit` makes the part fill the view and is recomputed
+only on load, reset, preset views, style change and resize, never while turning, so a turn
+never changes the scale. The status line shows user_zoom (1.0x = fitted).
 """
 from __future__ import annotations
 
@@ -37,7 +41,7 @@ VIEWS = {
 }
 COMMANDS = {
     "/open": "open a file or folder", "/view": "front back left right top bottom iso",
-    "/style": "ascii color code blocks", "/info": "details of the open file",
+    "/style": "hd ascii color code blocks", "/info": "details of the open file",
     "/help": "keys and commands", "/quit": "leave partty",
 }
 KEY = Style(bold=True, color="bright_white")   # keys: bright bold white
@@ -48,8 +52,8 @@ GAP = "   "
 
 # Help panel: (key, description) rows per group; a key of None is a plain line.
 HELP_GROUPS = {
-    "MOVE": [("← →", "turn"), ("↑ ↓", "tilt"), ("shift+↑↓←→", "big turn"), ("+ -", "zoom"),
-             ("w a s d", "pan"), ("r", "reset")],
+    "MOVE": [("← →", "turn"), ("↑ ↓", "tilt"), ("shift+↑↓←→", "turn 45°"), ("ctrl+↑↓←→", "turn 1°"),
+             ("+ -", "zoom"), ("w a s d", "pan"), ("r", "reset")],
     "VIEW": [("1", "front", "5", "top"), ("2", "back", "6", "bottom"), ("3", "left", "7", "iso"),
              ("4", "right"), ("m", "change style"), ("x", "axis marker")],
     "FILES": [("[", "previous file"), ("]", "next file"), (None, "drop a file to open it"), ("q", "quit")],
@@ -57,6 +61,20 @@ HELP_GROUPS = {
 }
 HELP_COLUMNS = (("MOVE", "FILES"), ("VIEW", "COMMANDS"))
 COL_W = 30  # width of the left column in the two-column panel
+
+# Mouse drag: degrees per cell. Cells are about twice as tall as wide, so a column turns
+# half as far as a row: the same hand movement turns the same amount either way.
+DRAG_YAW = 1.5
+DRAG_PITCH = 3.0
+ARROW_STEP = 5    # degrees per arrow tap
+BIG_STEP = 45     # shift+arrow
+FINE_STEP = 1     # ctrl+arrow (macOS Terminal/iTerm2 option+←/→ arrive as ctrl+←/→ too) or alt+arrow
+
+
+def tidy(a: float) -> float:
+    """Round an angle so repeated small turns never pile up float error (and presets stay exact)."""
+    a = round(a, 6)
+    return 0.0 if a == 0 else a
 
 
 def _help_block(name: str) -> list[Text]:
@@ -104,8 +122,8 @@ def help_text(width: int) -> Text:
 
 
 def norm_yaw(a: float) -> float:
-    a = (a + 180) % 360 - 180
-    return 180.0 if a == -180 else a
+    a = (tidy(a) + 180) % 360 - 180
+    return 180.0 if a == -180 else tidy(a)
 
 
 def parse_path(text: str) -> Path | None:
@@ -305,7 +323,7 @@ class View(Widget, can_focus=True):
     def __init__(self) -> None:
         super().__init__()
         self.strips: list[Strip] | None = None
-        self._drag: tuple[int, int] | None = None
+        self._drag: tuple[float, float, float, float] | None = None  # start x, y, yaw, pitch
 
     def render_line(self, y: int) -> Strip:
         w = self.size.width
@@ -321,7 +339,7 @@ class View(Widget, can_focus=True):
         return Strip.blank(w)
 
     def on_resize(self, event: events.Resize) -> None:
-        self.app.request_render()
+        self.app.refit()
 
     def on_key(self, event: events.Key) -> None:
         focused = self.screen.focused
@@ -339,7 +357,8 @@ class View(Widget, can_focus=True):
         self.app.open_text(event.text)
 
     def on_mouse_down(self, event: events.MouseDown) -> None:
-        self._drag = (event.screen_x, event.screen_y)
+        c = self.app.camera
+        self._drag = (event.screen_x, event.screen_y, c.yaw, c.pitch)
         self.capture_mouse()
 
     def on_mouse_up(self, event: events.MouseUp) -> None:
@@ -349,10 +368,11 @@ class View(Widget, can_focus=True):
     def on_mouse_move(self, event: events.MouseMove) -> None:
         if self._drag is None or not event.button:
             return
-        dx, dy = event.screen_x - self._drag[0], event.screen_y - self._drag[1]
-        self._drag = (event.screen_x, event.screen_y)
-        if dx or dy:
-            self.app.turn(dx * 3, -dy * 3)
+        # The angle is a function of the total distance from where the drag started, so tiny
+        # moves never round away and dragging out and back lands exactly on the start angle.
+        x0, y0, yaw0, pitch0 = self._drag
+        dx, dy = event.screen_x - x0, event.screen_y - y0
+        self.app.set_angles(yaw0 + dx * DRAG_YAW, pitch0 - dy * DRAG_PITCH)
 
     def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
         event.stop()
@@ -378,6 +398,9 @@ class Partty(App):
         yaw, pitch = VIEWS[view]
         self.camera = Camera(yaw=yaw, pitch=pitch)
         self.style = style or render.STYLES[0]
+        self.user_zoom = 1.0  # what + / - and the wheel change; shown in the status line
+        self.fit = 1.0        # zoom at which the part fills the view (see refit)
+        self._refit = True    # recompute fit at the next render, when the view size is known
         self.model = None
         self.scene = None
         self.bbox = None
@@ -417,6 +440,15 @@ class Partty(App):
         cols, rows = view.size.width, view.size.height
         source = self.scene if self.scene is not None else (self.model.image if self.model else None)
         if source is not None and cols > 0 and rows > 0:
+            if self._refit:
+                self._refit = False
+                self.fit = 1.0
+                if self.scene is not None:
+                    try:
+                        self.fit = float(render.fit_zoom(self.scene, self.camera, cols, rows, self.style))
+                    except Exception:  # a fitting bug must not stop the part from drawing
+                        self.fit = 1.0
+                self.apply_zoom()
             try:
                 view.strips = frame_to_strips(render.draw(source, self.camera, cols, rows, self.style, axes=self.axes))
             except Exception as e:  # a renderer bug must not crash the viewer
@@ -429,11 +461,11 @@ class Partty(App):
 
     def view_name(self) -> str:
         c = self.camera
-        name = next((n for n, v in VIEWS.items() if v == (c.yaw, c.pitch)), None)
+        name = next((n for n, v in VIEWS.items() if v == (tidy(c.yaw), tidy(c.pitch))), None)
         return name or f"yaw {c.yaw:g}  pitch {c.pitch:g}"
 
     def status_text(self, width: int) -> Text:
-        z = f"{self.camera.zoom:.2f}".rstrip("0")
+        z = f"{self.user_zoom:.2f}".rstrip("0")
         z += "0" if z.endswith(".") else ""
         right = Text(GAP.join((self.view_name(), f"{z}x", self.style)), DESC)
         help_hint = Text.assemble(("?", KEY), (" help", DESC))
@@ -474,17 +506,32 @@ class Partty(App):
         return self.model is not None and self.model.image is not None and self.scene is None
 
     def turn(self, dyaw: float, dpitch: float) -> None:
+        self.set_angles(self.camera.yaw + dyaw, self.camera.pitch + dpitch)
+
+    def set_angles(self, yaw: float, pitch: float) -> None:
+        """Turn to an absolute angle. Never refits: turning must not change the scale."""
         if self.flat():
             self.say(self.model.note or "flat preview: it cannot be turned")
             return
         c = self.camera
-        c.yaw = norm_yaw(c.yaw + dyaw)
-        c.pitch = max(-90.0, min(90.0, c.pitch + dpitch))
+        yaw, pitch = norm_yaw(yaw), tidy(max(-90.0, min(90.0, pitch)))
+        if (yaw, pitch) == (c.yaw, c.pitch):
+            return  # e.g. a mouse move inside the same cell: nothing to draw
+        c.yaw, c.pitch = yaw, pitch
         self.message = ""
         self.request_render()
 
+    def apply_zoom(self) -> None:
+        self.camera.zoom = self.fit * self.user_zoom
+
+    def refit(self) -> None:
+        """Fit the part to the view again at the next render (load, reset, preset, style, resize)."""
+        self._refit = True
+        self.request_render()
+
     def zoom_by(self, f: float) -> None:
-        self.camera.zoom = max(0.05, min(50.0, self.camera.zoom * f))
+        self.user_zoom = max(0.05, min(50.0, self.user_zoom * f))
+        self.apply_zoom()
         self.request_render()
 
     def set_view(self, name: str) -> None:
@@ -494,20 +541,20 @@ class Partty(App):
         self.camera.yaw, self.camera.pitch = VIEWS[name]
         self.camera.pan_x = self.camera.pan_y = 0.0
         self.say(name)
-        self.request_render()
+        self.refit()
 
     def set_style(self, name: str) -> None:
         self.style = name
-        self.request_render()
+        self.refit()  # blocks cells have a different aspect, so the fit changes
 
     def handle_view_key(self, key: str, char: str | None) -> bool:
-        arrows = {"right": (5, 0), "left": (-5, 0), "up": (0, 5), "down": (0, -5)}
+        arrows = {"right": (1, 0), "left": (-1, 0), "up": (0, 1), "down": (0, -1)}
         pans = {"w": (0, 0.05), "s": (0, -0.05), "a": (-0.05, 0), "d": (0.05, 0)}
-        base = key.removeprefix("shift+")
-        if base in arrows:
+        mod, _, base = key.rpartition("+")
+        steps = {"": ARROW_STEP, "shift": BIG_STEP, "ctrl": FINE_STEP, "alt": FINE_STEP}
+        if base in arrows and mod in steps:
             dy, dp = arrows[base]
-            k = 9 if key.startswith("shift+") else 1
-            self.turn(dy * k, dp * k)
+            self.turn(dy * steps[mod], dp * steps[mod])
         elif char in ("+", "="):
             self.zoom_by(1.25)
         elif char == "-":
@@ -526,8 +573,9 @@ class Partty(App):
             self.request_render()
         elif char == "r":
             self.camera = Camera()
+            self.user_zoom = 1.0
             self.message = ""
-            self.request_render()
+            self.refit()
         elif char in ("[", "]"):
             self.browse(1 if char == "]" else -1)
         elif char == "/":
@@ -605,12 +653,13 @@ class Partty(App):
         self.model, self.scene, self.bbox = model, scene, bbox
         self.current = model.path  # [ and ] browse the folder of the part on screen, not of a failed load
         c = self.camera
-        c.zoom, c.pan_x, c.pan_y = 1.0, 0.0, 0.0  # a new part starts fitted; turn and style carry over
+        c.pan_x, c.pan_y = 0.0, 0.0  # a new part starts fitted and centred; turn and style carry over
+        self.user_zoom = 1.0
         self.message, self.error = model.note, False
         if not self.message and model.colors is not None and not self.no_color:
-            self.message = "has colours: m or /style color"
+            self.message = "has colours: shown in hd, color and blocks"
         self.query_one("#header", Static).update(self.header_text())
-        self.request_render()
+        self.refit()
 
     def header_text(self) -> Text:
         m = self.model

@@ -22,12 +22,12 @@ def ansi(frame, plain: bool) -> str:
         parts, last = [], None
         for c in range(end):
             code = ""
-            if frame.fg is not None:
+            if frame.fg is not None and line[c] != " ":    # a blank cell needs no colour
                 code += "38;2;{};{};{}".format(*frame.fg[r, c].tolist())
             if frame.bg is not None and frame.bg[r, c].any():  # black = the terminal's own background
                 code += (";" if code else "") + "48;2;{};{};{}".format(*frame.bg[r, c].tolist())
-            if code != last:
-                parts.append(f"\x1b[0;{code}m")
+            if code != last and (code or line[c] != " "):
+                parts.append(f"\x1b[0;{code}m" if code else "\x1b[0m")
                 last = code
             parts.append(line[c])
         out.append("".join(parts) + ("\x1b[0m" if end else ""))
@@ -37,10 +37,10 @@ def ansi(frame, plain: bool) -> str:
 def main(argv: list[str] | None = None) -> int:
     from partty.app import VIEWS, supported_files
 
-    p = argparse.ArgumentParser(prog="partty", description="View CAD parts as ASCII art in the terminal.")
+    p = argparse.ArgumentParser(prog="partty", description="View CAD parts in the terminal: braille HD, ASCII art or colour blocks.")
     p.add_argument("path", nargs="?", help="file (.stl .3mf .sldprt .sldasm) or folder")
     p.add_argument("--print", action="store_true", help="draw one frame to stdout and exit")
-    p.add_argument("--style", default="ascii", help="ascii, color, code or blocks")
+    p.add_argument("--style", help="hd (default: braille, fine detail), ascii, color, code or blocks")
     p.add_argument("--color", action="store_true", help="with --print: add truecolor escapes (plain text otherwise)")
     p.add_argument("--view", default="iso", choices=list(VIEWS))
     p.add_argument("--size", help="COLSxROWS (default: terminal size)")
@@ -48,6 +48,7 @@ def main(argv: list[str] | None = None) -> int:
     a = p.parse_args(argv)
 
     from partty import render
+    a.style = a.style or render.STYLES[0]
     if a.style not in render.STYLES:
         p.error(f"--style must be one of {', '.join(render.STYLES)}")
     if not a.print:
@@ -82,6 +83,8 @@ def main(argv: list[str] | None = None) -> int:
         source = render.Scene(model.tris, model.colors) if model.tris is not None else model.image
         if model.tris is not None and source.n == 0:
             raise LoadError(f"{path.name}: every triangle has zero area; nothing to draw.")
+        if model.tris is not None:
+            cam.zoom = render.fit_zoom(source, cam, cols, rows, a.style)  # the part fills the frame
         frame = render.draw(source, cam, cols, rows, a.style, axes=not a.no_axes)
     except LoadError as e:
         print(f"partty: {e}", file=sys.stderr)
