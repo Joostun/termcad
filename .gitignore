@@ -4,4 +4,6 @@ __pycache__/
 build/
 dist/
 .pytest_cache/
-samples/
+# samples/ holds third-party downloads: never commit them. Only the generator script is tracked.
+samples/*
+!samples/make_samples.py
