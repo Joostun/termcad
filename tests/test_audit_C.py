@@ -92,3 +92,19 @@ def test_every_part_skipped_is_a_clear_error(tmp_path):
     with pytest.raises(LoadError, match=r"nothing to draw: every part is a slicer modifier.*"
                                          r"2 slicer parts not drawn \(1 modifier, 1 negative part\)"):
         _bambu(tmp_path, ["modifier_part", "negative_part"])
+
+
+def test_caps_count_only_parts_that_are_drawn(tmp_path, monkeypatch):
+    # part 1: 1 triangle, drawn; part 2: 2 triangles, a modifier. Drawn: 1 triangle, 2 placements
+    # (the object and part 1). The skipped part must not push the file over either cap.
+    monkeypatch.setattr(threemf, "MAX_TRIS", 1)
+    monkeypatch.setattr(threemf, "MAX_COPIES", 2)
+    m = _bambu(tmp_path, ["normal_part", "modifier_part"])
+    assert len(m.tris) == 1 and m.warnings == ["1 slicer part not drawn (1 modifier)"]
+    monkeypatch.setattr(threemf, "MAX_COPIES", 1)          # the drawn ones still count
+    with pytest.raises(LoadError, match="too many component copies"):
+        _bambu(tmp_path, ["normal_part", "modifier_part"])
+    monkeypatch.setattr(threemf, "MAX_COPIES", 2)
+    monkeypatch.setattr(threemf, "MAX_TRIS", 0)
+    with pytest.raises(LoadError, match="too many triangles"):
+        _bambu(tmp_path, ["normal_part", "modifier_part"])

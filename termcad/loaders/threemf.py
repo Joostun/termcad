@@ -155,10 +155,22 @@ def _load(path: Path, zf: zipfile.ZipFile) -> Model:
         used = {c[1] for o in rootpart.objects.values() for c in o["comps"] if not c[0]}
         items = [(None, oid, np.eye(4)) for oid in rootpart.objects if oid not in used]
         note = "no build items; showing all objects"
+    # Only what will be drawn counts towards the caps: a build item's own triangles plus its parts, less the
+    # slicer volumes that are skipped. Skipped parts are still walked by count() (memoised, so the cost is
+    # per distinct object, bounded by the file's size) to keep cycle and missing-object errors, but emit()
+    # never expands them, so their copies cost nothing and are not counted.
     total = copies = 0
     for ipath, oid, _ in items:
-        t, c = count(part(ipath, rootpart.name), oid, ())
-        total, copies = total + t, copies + c
+        pt = part(ipath, rootpart.name)
+        obj = pt.objects.get(oid)
+        if obj is None:
+            raise LoadError(f"{name}: reference to missing object {oid} in {pt.name}.")
+        total += len(obj["t"]) if obj["t"] is not None else 0
+        copies += 1
+        for cpath, cid, _ in obj["comps"]:
+            t, c = count(part(cpath, pt.name), cid, ((pt.name, oid),))
+            if (oid, cid) not in part_skip:
+                total, copies = total + t, copies + c
     if total > MAX_TRIS:
         raise LoadError(f"{name}: too many triangles ({total:,}; termcad opens up to {MAX_TRIS:,}).")
     if copies > MAX_COPIES:
