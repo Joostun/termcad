@@ -137,9 +137,19 @@ def _signature(n: Node) -> tuple:
     return (n.name, n.kind, n.type, n.suppressed, n.hidden, n.count, tuple(_signature(c) for c in n.children))
 
 
+PER_COPY = ("position mm", "rotation")   # details that differ between copies placed apart
+
+
+def _shared_details(n: Node) -> tuple:
+    """Details that must match for copies to share a row: everything shown except where each copy is
+    placed (file, configuration, bounding box, geometry, ...); one row shows only the first copy's."""
+    d = n.details if isinstance(n.details, dict) else {}
+    return tuple(sorted((str(k), str(v)) for k, v in d.items() if k not in PER_COPY))
+
+
 def group(nodes: list[Node], depth: int, parent: Item | None) -> list[Item]:
-    """Items for sibling nodes; components equal but for their "-N" instance suffix (same file, state
-    and children) become one row. Nodes the loader grouped already (count > 1) are left as they are, so
+    """Items for sibling nodes; components equal but for their "-N" instance suffix (same file,
+    configuration and other details, state and children) become one row. Nodes the loader grouped already (count > 1) are left as they are, so
     no copy is counted twice and a copy the loader kept apart (e.g. other suppressions) stays apart."""
     out: list[Item] = []
     groups: dict[tuple, list[Node]] = {}
@@ -147,7 +157,7 @@ def group(nodes: list[Node], depth: int, parent: Item | None) -> list[Item]:
         if n.kind != "component" or n.count > 1:
             out.append(Item([n], depth, parent))
             continue
-        key = (base_name(n.name), n.type, n.approx, n.suppressed, n.hidden, n.details.get("file"),
+        key = (base_name(n.name), n.type, n.approx, n.suppressed, n.hidden, _shared_details(n),
                tuple(_signature(c) for c in n.children))
         if key in groups:
             groups[key].append(n)

@@ -298,3 +298,15 @@ async def test_renderer_without_detail_is_called_as_before(fr):
         assert fr.draws - n == 1
         await pilot.pause(0.6)
         assert fr.draws - n == 1                                         # every frame is full: no settle
+
+
+# ---- review round 1 -------------------------------------------------------------------------
+def test_copies_in_different_configurations_are_separate_rows():
+    def bolt(i, cfg, size):
+        return Node(f"Bolt-{i}", kind="component", type="part", tris=(i, i + 1),
+                    details={"file": "Bolt.SLDPRT", "configuration": cfg, "bbox mm": f"0 0 0 .. 6 {size} 6",
+                             "position mm": f"{i} 0 0", "rotation": "1 0 0 / 0 1 0 / 0 0 1"})
+    rows = group([bolt(0, "M6x20", 20), bolt(1, "M6x80", 80), bolt(2, "M6x80", 80)], 0, None)
+    assert [r.label() for r in rows] == ["Bolt-0", "Bolt x2"]       # placement alone does not split copies
+    assert rows[1].node.details["configuration"] == "M6x80"
+    assert "M6x20" in details_text(rows[0]).plain
