@@ -481,3 +481,19 @@ def test_budget_simplification_still_said():
     bun = pf.Bundle("x.sldprt", meshes=[("p", t)], instances=[(0, np.eye(4))])
     m = pf.to_model(bun, "x.sldprt", budget=1000)
     assert len(m.tris) <= 1000 and m.warnings == ["Meshes simplified to fit the 1k triangle budget"]
+
+
+def test_viewing_assembly_says_when_the_planner_simplifies(tmp_path):
+    src, _ = big_direct_asm(tmp_path)
+    m = sw.load(src)
+    assert len(m.tris) <= assembly.TOTAL_TRIS
+    assert "2 parts simplified to fit the 150k triangle budget: a, c" in m.warnings
+
+
+def test_small_assembly_view_has_no_simplification_warning(tmp_path):
+    write_stl(tmp_path / "a.stl", dense(100, 8))
+    models = [{"id": "2", "name": "a", "bbox": "0 0 0 0.05 0.05 0.05"},
+              {"id": "1", "name": "asm", "refs": [{"name": "a", "num": 1, "model": "2"}]}]
+    p = b.write(tmp_path / "s.sldasm", b.record(sw.COMPONENT_TREE, b.component_tree(models, "1")))
+    m = sw.load(p)
+    assert len(m.tris) == 100 and not [w for w in m.warnings if "simplified" in w]
