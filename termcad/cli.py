@@ -161,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
     if not a.path:
         p.error("--print needs a file")
     try:
-        from termcad.loaders import load
+        from termcad import sandbox   # parses in a watched child (memory and time limits), like the app
 
         if a.size:
             try:
@@ -179,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
             if not files:
                 raise LoadError(f"{path}: no supported files in this folder.")
             path = files[0]
-        model = load(path)
+        model = sandbox.load(path)
         yaw, pitch = VIEWS[a.view]
         cam = Camera(yaw=yaw, pitch=pitch)
         source = render.Scene(model.tris, model.colors) if model.tris is not None else model.image
