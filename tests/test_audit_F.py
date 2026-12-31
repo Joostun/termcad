@@ -3,6 +3,7 @@ import importlib.util
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import numpy as np
@@ -85,6 +86,22 @@ def test_generator_runs_as_a_script(tmp_path):
 def test_samples_gitignore(path, ignored):
     r = subprocess.run(["git", "-C", str(ROOT), "check-ignore", "-q", "--no-index", path], timeout=30)
     assert (r.returncode == 0) == ignored
+
+
+# ---------------------------------------------------------------- 11b: dependency floors
+
+def test_dependency_floors_are_the_tested_ones():
+    deps = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["dependencies"]
+    assert "textual>=1.0" in deps          # 0.89.1 and older fail: no Input(select_on_focus=)
+    assert "numpy>=1.26" in deps           # lowest numpy with Python 3.12 wheels, tested together with the rest
+
+
+def test_textual_floor_has_the_apis_termcad_uses():
+    import inspect
+    from textual.app import App
+    from textual.widgets import Input
+    assert "select_on_focus" in inspect.signature(Input.__init__).parameters
+    assert "ansi_color" in inspect.signature(App.__init__).parameters
 
 
 # ---------------------------------------------------------------- 12: CI workflow
