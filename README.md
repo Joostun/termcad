@@ -28,7 +28,7 @@ Works in Windows Terminal, macOS Terminal/iTerm2 and Linux terminals. Truecolor 
 
 ## Scale
 
-The part fills the view: termcad fits it when a file opens, on `r`, on a preset view (`1`–`7`, `/view`), when the style changes and when the terminal is resized. While you turn, zoom or pan, big parts are drawn from a simplified copy (about 400k triangles) so every frame stays fast; 0.2 s after you stop, one full-detail frame replaces it, and then nothing more is drawn. Turning never refits, so a turn never changes the scale and the part doesn't pump in and out while you move it; turned to an angle where it is wider, it may run past the edge until the next fit. The status line shows zoom relative to the fit: `1.0x` is fitted, `+` / `-` and the wheel multiply it, and a refit keeps your zoom. Flat SolidWorks previews are not refitted.
+The part fills the view: termcad fits it when a file opens, on `r`, on a preset view (`1`–`7`, `/view`), when the style changes and when the terminal is resized. While you turn, zoom or pan, big parts are drawn from a simplified copy (about 400k triangles) so every frame stays fast; 0.6 s after you stop (longer than the keyboard's repeat delay, so holding a key doesn't interrupt it), one full-detail frame replaces it, and then nothing more is drawn. Turning never refits, so a turn never changes the scale and the part doesn't pump in and out while you move it; turned to an angle where it is wider, it may run past the edge until the next fit. The status line shows zoom relative to the fit: `1.0x` is fitted, `+` / `-` and the wheel multiply it, and a refit keeps your zoom. Flat SolidWorks previews are not refitted.
 
 ## Colour
 
@@ -109,8 +109,10 @@ Part files come from anywhere, so termcad treats them as hostile:
 - **The memory limit does not cover SolidWorks itself.** On Windows the loader drives SolidWorks through COM; SolidWorks is a separate program that termcad starts or reuses, and its memory is neither counted nor limited. Only the loader process is.
 - **Cancelling.** `Esc` cancels a load; `q`, `/quit` and `Ctrl+C` cancel it and exit at once. A SolidWorks load is first asked to stop, so it can restore SolidWorks' STL settings, close the documents it opened and quit a SolidWorks it started; it is killed if it hasn't stopped after 10 s, and the loader process ends itself 30 s after a stop request or when termcad has exited. Other loads are killed at once.
 - **Caps.** File size, declared and actual unpacked sizes, record counts, tree depth, component counts (3MF copies of empty objects included) and the work spent decoding SolidWorks display data are all capped, and circular references are refused.
+- **Bounded memory in the viewer.** A loaded mesh reaches the viewer with at most 1.5M triangles: bigger ones (a tiny 3MF can expand to millions) are simplified in the loader process first, with a warning, and the viewer checks the size and type of everything the loader hands back before reading it.
 - **Bounded drawing.** Each frame rasterizes at most a fixed number of pixels, nearest triangles first; a part too dense to draw fully (thousands of stacked surfaces) shows `too dense to draw fully` instead of using gigabytes of memory.
-- **Terminal text.** File names and every bit of text from a file (names, notes, features, errors quoting them) are cleaned of control characters before they are shown or printed, so a file can't send terminal escape sequences; text that looks like markup is shown as written.
+- **Terminal text.** File names and every bit of text from a file (names, notes, features, errors quoting them) are cleaned of control characters and bidirectional formatting characters before they are shown or printed, so a file can't send terminal escape sequences or disguise a name; text that looks like markup is shown as written.
+- **Images.** Preview images are decoded only as PNG/BMP, so a file can't get an image library to run Ghostscript or other helpers.
 - **Slicer parts.** In Bambu Studio / OrcaSlicer 3MF files, modifier, negative, support-blocker and support-enforcer parts are not drawn; the status line says how many were skipped.
 
 ## SolidWorks
