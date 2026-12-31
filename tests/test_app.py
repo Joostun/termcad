@@ -41,7 +41,7 @@ TRI = np.array([[[0, 0, 0], [84, 0, 0], [0, 40, 22.5]]], float)
 GATE = threading.Event()
 
 
-def fake_load(path):
+def fake_load(path, cancel=None):
     path = Path(path)
     if path.name.startswith("bad"):
         raise LoadError(f"{path.name}: file is damaged")
@@ -274,7 +274,7 @@ def test_cli_print_plain_unless_color(tmp_path, capsys):
 
 
 async def test_colour_hint_and_accent_errors(fr, monkeypatch):
-    monkeypatch.setattr(app_mod, "load", lambda p: Model(Path(p), tris=TRI.copy(), colors=np.zeros((1, 3), np.uint8))
+    monkeypatch.setattr(app_mod, "load", lambda p, cancel=None: Model(Path(p), tris=TRI.copy(), colors=np.zeros((1, 3), np.uint8))
                         if not Path(p).name.startswith("bad") else fake_load(p))
     app = Partty("part.3mf")
     async with app.run_test(size=(100, 30)) as pilot:
@@ -537,3 +537,40 @@ async def test_one_input_one_frame_including_refits(fr):
         assert fr.draws == n
         await pilot.pause(0.5)
         assert fr.draws == n
+
+
+async def test_esc_cancels_a_running_load_and_keeps_the_part(fr, monkeypatch):
+    import threading
+    started, released = threading.Event(), threading.Event()
+
+    def slow_load(path, cancel=None):
+        if "slow" not in str(path):
+            return fake_load(path)
+        started.set()
+        assert cancel is not None and cancel.wait(5)      # the app sets the event on Esc
+        released.set()
+        raise LoadError("Load cancelled.")
+
+    monkeypatch.setattr(app_mod, "load", slow_load)
+    app = Partty("part.stl")
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        before = app.scene
+        app.open_path(Path("slow.stl"))
+        await pilot.pause()
+        assert started.wait(5)
+        assert "Esc cancels" in status(app)
+        await pilot.press("escape")
+        assert released.wait(5)
+        await pilot.pause()
+        assert app.scene is before                        # the part on screen stays
+        assert "Load cancelled." in status(app)
+
+
+async def test_load_warnings_show_in_status(fr, monkeypatch):
+    monkeypatch.setattr(app_mod, "load", lambda p, cancel=None: Model(
+        Path(p), tris=TRI.copy(), warnings=["3 small parts drawn as boxes (over 150k triangle budget)"]))
+    app = Partty("part.stl")
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        assert "3 small parts drawn as boxes" in status(app)

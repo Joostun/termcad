@@ -139,7 +139,7 @@ def test_code_style_off_keeps_syntax_colours_and_modes_tint_it():
 
 # ---------------------------------------------------------------- app
 
-def coloured_load(path):
+def coloured_load(path, cancel=None):
     path = Path(path)
     if path.name.startswith("col"):
         return Model(path, tris=APP_TRI.copy(), colors=np.full((1, 3), 200, np.uint8))

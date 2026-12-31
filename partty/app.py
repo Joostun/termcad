@@ -28,7 +28,10 @@ from textual.suggester import Suggester
 from textual.widget import Widget
 from textual.widgets import Input, Static
 
-from partty.loaders import EXTENSIONS, load
+import threading
+
+from partty.loaders import EXTENSIONS
+from partty.sandbox import load  # parses in a watched child process (memory and time limits)
 from partty.types import Camera, LoadError
 
 from partty import render
@@ -316,6 +319,7 @@ class Prompt(Input):
             self.value = ""  # Input's own _on_paste then inserts the text (Textual calls each class's handler)
 
     def action_leave(self) -> None:
+        self.app.cancel_load()
         self.value = ""
         self.app.query_one(View).focus()
 
@@ -614,6 +618,8 @@ class Partty(App):
     def handle_view_key(self, key: str, char: str | None) -> bool:
         arrows = {"right": (1, 0), "left": (-1, 0), "up": (0, 1), "down": (0, -1)}
         pans = {"w": (0, 0.05), "s": (0, -0.05), "a": (-0.05, 0), "d": (0.05, 0)}
+        if key == "escape":
+            return self.cancel_load()
         mod, _, base = key.rpartition("+")
         steps = {"": ARROW_STEP, "shift": BIG_STEP, "ctrl": FINE_STEP, "alt": FINE_STEP}
         if base in arrows and mod in steps:
@@ -685,14 +691,27 @@ class Partty(App):
                 self.say(f"{path}: no {', '.join(EXTENSIONS)} files in this folder", error=True)
                 return
             path = files[0]
+        self.cancel_load(quiet=True)             # a newer open replaces a load still running
         self.generation += 1
-        self.say(f"loading {path.name} …")
-        self._load(path, self.generation)
+        self._cancel = threading.Event()
+        self.say(f"loading {path.name} …  (Esc cancels)")
+        self._load(path, self.generation, self._cancel)
 
-    @work(thread=True, exclusive=True, group="load")
-    def _load(self, path: Path, gen: int) -> None:
+    def cancel_load(self, quiet: bool = False) -> bool:
+        """Stop the running load, if any; the part on screen stays. Returns True if one was running."""
+        ev = getattr(self, "_cancel", None)
+        if ev is None or ev.is_set():
+            return False
+        ev.set()
+        self.generation += 1                     # its result, if it still arrives, is ignored
+        if not quiet:
+            self.say("Load cancelled.")
+        return True
+
+    @work(thread=True, group="load")
+    def _load(self, path: Path, gen: int, cancel: threading.Event) -> None:
         try:
-            model = load(path)
+            model = load(path, cancel=cancel)
             scene = bbox = None
             if model.tris is not None:
                 pts = model.tris.reshape(-1, 3)
@@ -711,17 +730,21 @@ class Partty(App):
 
     def _failed(self, gen: int, message: str) -> None:
         if gen == self.generation:
+            self._cancel.set()
             self.say(message, error=True)
 
     def _loaded(self, gen: int, model, scene, bbox) -> None:
         if gen != self.generation:
-            return  # a newer file was opened meanwhile
+            return  # a newer file was opened meanwhile, or the load was cancelled
+        self._cancel.set()
         self.model, self.scene, self.bbox = model, scene, bbox
         self.current = model.path  # [ and ] browse the folder of the part on screen, not of a failed load
         c = self.camera
         c.pan_x, c.pan_y = 0.0, 0.0  # a new part starts fitted and centred; turn and style carry over
         self.user_zoom = 1.0
-        self.message, self.error = model.note, False
+        warnings = list(getattr(model, "warnings", None) or [])
+        self.message = "; ".join(warnings) if warnings else model.note   # warnings first, e.g. parts drawn as boxes
+        self.error = False
         self.color_mode = self.default_mode()   # a picked mode carries over where it applies, else off
         self.query_one("#header", Static).update(self.header_text())
         self.refit()

@@ -8,6 +8,7 @@ from pathlib import Path
 from partty.types import LoadError, Model
 
 EXTENSIONS = (".stl", ".3mf", ".sldprt", ".sldasm")
+MAX_FILE_BYTES = 2 * 1024 ** 3   # any file bigger than this is refused before it is read
 
 
 def load(path) -> Model:
@@ -20,6 +21,10 @@ def load(path) -> Model:
     if not path.is_file():
         raise LoadError(f"{path}: no such file.")
     try:
+        size = path.stat().st_size
+        if size > MAX_FILE_BYTES:
+            raise LoadError(f"{path.name}: file is {size / 1024 ** 3:.1f} GB, over the "
+                            f"{MAX_FILE_BYTES / 1024 ** 3:.0f} GB limit.")
         if ext == ".stl":
             from partty.loaders.stl import load as _load
         elif ext == ".3mf":
