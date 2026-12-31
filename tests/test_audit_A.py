@@ -86,3 +86,65 @@ def test_print_passes_cancel_free_call(tmp_path, capsys, monkeypatch):
     p = small_3mf(tmp_path / "a.3mf")
     assert cli.main([str(p), "--print", "--size", "30x10"]) == 0
     assert seen == [p]
+
+
+# ---------------------------------------------------------------- 5
+
+def assert_clean(*texts):
+    for t in texts:
+        assert not CONTROL.search(t), repr(t)
+
+
+def test_print_cleans_file_name_in_errors(tmp_path, capsys):
+    p = tmp_path / f"bad{EVIL}.stl"
+    p.write_bytes(b"not an stl at all")
+    assert cli.main([str(p), "--print", "--size", "30x10"]) == 1
+    out, err = capsys.readouterr()
+    assert "pwn" in err and "evil" in err
+    assert_clean(out, err)
+
+
+def test_print_cleans_note_and_loader_errors(tmp_path, capsys, monkeypatch):
+    real = sandbox.load
+    target = {"t": T + "evil_model"}
+    monkeypatch.setattr(sandbox, "load", lambda path, **kw: real(path, _target=target["t"], **kw))
+    p = small_3mf(tmp_path / f"a{EVIL}.3mf")
+    assert cli.main([str(p), "--print", "--size", "30x10"]) == 0
+    out, err = capsys.readouterr()
+    assert "note" in err and "pwn" in err
+    assert_clean(out, err)
+    target["t"] = T + "evil_error"
+    assert cli.main([str(p), "--print", "--size", "30x10"]) == 1
+    out, err = capsys.readouterr()
+    assert "bad data" in err
+    assert_clean(out, err)
+
+
+def test_print_cleans_unexpected_errors(tmp_path, capsys, monkeypatch):
+    def boom(path, **kw):
+        raise ValueError(f"weird {EVIL}")
+    monkeypatch.setattr(sandbox, "load", boom)
+    p = small_3mf(tmp_path / f"a{EVIL}.3mf")
+    assert cli.main([str(p), "--print"]) == 1
+    out, err = capsys.readouterr()
+    assert "ValueError" in err and "weird" in err
+    assert_clean(out, err)
+
+
+def test_export_cleans_names_and_warnings(tmp_path, capsys, monkeypatch):
+    real = sandbox.load_isolated
+    monkeypatch.setattr(sandbox, "load_isolated",
+                        lambda path, **kw: real(path, **{**kw, "_target": T + "evil_export"}))
+    src = tmp_path / f"p{EVIL}.sldprt"
+    src.write_bytes(b"junk")
+    assert cli.main(["export", str(src)]) == 0
+    out, err = capsys.readouterr()
+    assert "Wrote" in out and "warn" in err
+    assert_clean(out, err)
+    for args in (["export", str(src)],                                 # exists
+                 ["export", str(tmp_path / f"m{EVIL}.sldprt")],        # no such file
+                 ["export", str(tmp_path / f"m{EVIL}.stl")]):          # wrong kind
+        assert cli.main(args) == 1
+        out, err = capsys.readouterr()
+        assert "pwn" in err
+        assert_clean(out, err)
