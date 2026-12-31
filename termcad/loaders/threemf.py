@@ -31,6 +31,7 @@ import numpy as np
 from termcad.types import LoadError, Model
 
 MAX_TRIS = 10_000_000  # after expanding components; guards against tiny files that multiply out
+MAX_COPIES = 100_000   # object placements after expanding components, empty objects included
 
 CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
 PROD = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
@@ -99,8 +100,10 @@ def _load(path: Path, zf: zipfile.ZipFile) -> Model:
     obj_ext, part_ext = _extruders(zf, files)
     counts: dict = {}
 
-    def count(pt: _Part, oid: str, stack: tuple) -> int:
-        """Triangles an object expands to, memoised, so a tiny file that multiplies out is refused cheaply."""
+    def count(pt: _Part, oid: str, stack: tuple) -> tuple[int, int]:
+        """(triangles, object placements) an object expands to, memoised, so a tiny file that multiplies
+        out is refused cheaply. Placements count empty objects too, which add no triangles but still cost
+        a step each to expand."""
         key = (pt.name, oid)
         if key in stack:
             raise LoadError(f"{name}: component cycle at object {oid} in {pt.name}.")
@@ -108,8 +111,12 @@ def _load(path: Path, zf: zipfile.ZipFile) -> Model:
             obj = pt.objects.get(oid)
             if obj is None:
                 raise LoadError(f"{name}: reference to missing object {oid} in {pt.name}.")
-            own = len(obj["t"]) if obj["t"] is not None else 0
-            counts[key] = own + sum(count(part(p, pt.name), c, stack + (key,)) for p, c, _ in obj["comps"])
+            tri = len(obj["t"]) if obj["t"] is not None else 0
+            copies = 1
+            for p, c, _ in obj["comps"]:
+                ct, cc = count(part(p, pt.name), c, stack + (key,))
+                tri, copies = tri + ct, copies + cc
+            counts[key] = (tri, copies)
         return counts[key]
 
     def emit(pt: _Part, oid: str, m: np.ndarray, stack: tuple, top: str, comp: str | None) -> None:
@@ -138,9 +145,14 @@ def _load(path: Path, zf: zipfile.ZipFile) -> Model:
         used = {c[1] for o in rootpart.objects.values() for c in o["comps"] if not c[0]}
         items = [(None, oid, np.eye(4)) for oid in rootpart.objects if oid not in used]
         note = "no build items; showing all objects"
-    total = sum(count(part(ipath, rootpart.name), oid, ()) for ipath, oid, _ in items)
+    total = copies = 0
+    for ipath, oid, _ in items:
+        t, c = count(part(ipath, rootpart.name), oid, ())
+        total, copies = total + t, copies + c
     if total > MAX_TRIS:
         raise LoadError(f"{name}: too many triangles ({total:,}; termcad opens up to {MAX_TRIS:,}).")
+    if copies > MAX_COPIES:
+        raise LoadError(f"{name}: too many component copies ({copies:,}; termcad opens up to {MAX_COPIES:,}).")
     for ipath, oid, m in items:
         emit(part(ipath, rootpart.name), oid, m, (), oid, None)
 
