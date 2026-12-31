@@ -35,6 +35,13 @@ COLOR_MODES = ("off", "file", "direction", "solid")
 DEFAULT_SOLID = (255, 136, 0)
 RAMP = np.array(list(".,-~:;=!*#$@"))
 MAX_TRIS = 400_000
+# Raster work bounds: memory per piece and work per frame stay fixed however much the triangles cover
+# (thousands of stacked sheets, a few huge triangles zoomed far in). A frame that hits FRAME_* keeps the
+# nearest triangles and sets Frame.partial.
+CHUNK_PIXELS = 1 << 22     # pixels (~4M) expanded at once
+CHUNK_ROWS = 1 << 20       # triangle rows expanded at once
+FRAME_PIXELS = 1 << 24     # pixels per frame (~16M; 1M-triangle parts at 400x100 use well under 1M)
+FRAME_ROWS = 1 << 23       # rows per frame
 CELL_ASPECT = 2.0      # terminal cell height / width
 SUB_X, SUB_Y = 2, 4    # pixels per cell; pixel aspect = CELL_ASPECT * SUB_X / SUB_Y = 1
 AMBIENT = 0.25
@@ -360,11 +367,29 @@ class _Pixels:
         self.scale = 1.0
         self.facing = None                                # (n, 3) face normals turned toward the viewer
         self.rgb = None                                   # (h, w, 3) direction tint, 0 where empty
+        self.partial = False                              # the frame's work budget was hit
+
+
+def _pieces(cum, step, limit):
+    """Split consecutive items, given their inclusive running total `cum`, into pieces [a, b) of total
+    size at most `step` (an item bigger than step gets a piece of its own), stopping before the running
+    total passes `limit`. Returns (pieces, whether items were left out)."""
+    pieces, a, base = [], 0, 0
+    while a < len(cum):
+        b = int(np.searchsorted(cum, min(base + step, limit), "right"))
+        if b <= a:
+            if cum[a] > limit:
+                break
+            b = a + 1
+        pieces.append((a, b))
+        base, a = int(cum[b - 1]), b
+    return pieces, a < len(cum)
 
 
 def _raster(scene, cam, w, h, direction=False, skip=None):
     """Rasterise the scene onto an (h, w) grid of square pixels. direction=True also fills px.rgb with
-    the direction tint, interpolated per pixel like the shade. skip: mask of triangles not to draw."""
+    the direction tint, interpolated per pixel like the shade. skip: mask of triangles not to draw.
+    Work is bounded per frame (see FRAME_PIXELS); out.partial says it was hit."""
     out = _Pixels(h, w)
     if scene.n == 0 or w == 0 or h == 0:
         return out
@@ -423,28 +448,60 @@ def _raster(scene, cam, w, h, direction=False, skip=None):
     det = np.where(det == 0, np.inf, det)
     c, gx, gy = _plane(x, y, d, det)                      # depth plane
 
-    # Expand triangles into rows (row centres in [ymin, ymax)), find the span [xl, xr) at the centre.
-    t, k = _expand(r1 - r0 + 1)
-    row = r0[t] + k
-    yc = row + 0.5
-    x_long = xa[t] + (yc - ya[t]) * s_long[t]
-    e = 2 * t + (yc >= yb[t])
-    x_short = ex[e] + (yc - ey[e]) * es[e]
-    c0 = np.maximum(np.ceil(np.minimum(x_long, x_short) - 0.5), 0).astype(np.int64)
-    c1 = np.minimum(np.ceil(np.maximum(x_long, x_short) - 0.5) - 1, w - 1).astype(np.int64)
-    n = np.maximum(c1 - c0 + 1, 0)
-
-    # Expand rows into pixels.
-    u, k = _expand(n)
-    tri, col = t[u], c0[u] + k
-    pix = row[u] * w + col
-    depth = c[tri] + gx[tri] * (col + 0.5) + gy[tri] * ((pix // w) + 0.5)
-
-    # Z-buffer: pack quantised depth (high bits) and local triangle index (low 32) into one int64 key.
-    # Depth is quantised to 2^-22 of the radius, so coplanar overlaps tie and the index decides, stably.
-    q = np.clip((depth + 1.0) * 2.0**22, 0, 2**31 - 1).astype(np.int64)
+    # Expand triangles into rows (row centres in [ymin, ymax)) and rows into pixels, in pieces of at most
+    # CHUNK_ROWS rows and CHUNK_PIXELS pixels, so memory stays bounded however much the triangles cover.
+    # The z-buffer keeps the max key, so the order of pieces never changes the picture; when more than
+    # one piece is needed the nearest triangles go first, and a frame stops after FRAME_ROWS rows or
+    # FRAME_PIXELS pixels (out.partial), keeping what is in front.
     zbuf = np.full(h * w, -1, np.int64)
-    np.maximum.at(zbuf, pix, (q << 32) | tri)
+    nrow = r1 - r0 + 1
+    order = None
+    if nrow.sum() > CHUNK_ROWS or (nrow * (np.minimum(_mx(x), w) - np.maximum(_mn(x), 0) + 1)).sum() > CHUNK_PIXELS:
+        order = np.argsort(-_mx(d), kind="stable")
+    pieces, out.partial = _pieces(np.cumsum(nrow if order is None else nrow[order]), CHUNK_ROWS, FRAME_ROWS)
+    pixels_left = FRAME_PIXELS
+    for a, b in pieces:
+        if pixels_left <= 0:
+            out.partial = True
+            break
+        sub = np.arange(a, b) if order is None else order[a:b]
+        # Rows of these triangles; the span [xl, xr) at each row's centre.
+        t, k = _expand(nrow[sub])
+        t = sub[t]
+        row = r0[t] + k
+        yc = row + 0.5
+        x_long = xa[t] + (yc - ya[t]) * s_long[t]
+        e = 2 * t + (yc >= yb[t])
+        x_short = ex[e] + (yc - ey[e]) * es[e]
+        c0 = np.maximum(np.ceil(np.minimum(x_long, x_short) - 0.5), 0).astype(np.int64)
+        c1 = np.minimum(np.ceil(np.maximum(x_long, x_short) - 0.5) - 1, w - 1).astype(np.int64)
+        n = np.maximum(c1 - c0 + 1, 0)
+        del k, yc, x_long, e, x_short, c1
+        cuts, cut = _pieces(np.cumsum(n), CHUNK_PIXELS, pixels_left)
+        out.partial |= cut
+        for pa, pb in cuts:
+            # Rows into pixels.
+            u, k = _expand(n[pa:pb])
+            u += pa
+            tri, col = t[u], c0[u] + k
+            del k
+            pix = row[u] * w + col
+            del u
+            depth = c[tri] + gx[tri] * (col + 0.5) + gy[tri] * ((pix // w) + 0.5)
+            del col
+            # Z-buffer: pack quantised depth (high bits) and local triangle index (low 32) into one int64
+            # key. Depth is quantised to 2^-22 of the radius, so coplanar overlaps tie and the index
+            # decides, stably.
+            q = np.clip((depth + 1.0) * 2.0**22, 0, 2**31 - 1).astype(np.int64)
+            del depth
+            q <<= 32
+            q |= tri
+            del tri
+            np.maximum.at(zbuf, pix, q)
+            pixels_left -= len(pix)
+            del pix, q
+        if cut:
+            break
     hit = np.flatnonzero(zbuf >= 0)
     lt = zbuf[hit] & 0xFFFFFFFF                           # local (kept) triangle per hit pixel
     hc, hr = hit % w + 0.5, hit // w + 0.5
@@ -668,7 +725,9 @@ def draw(scene_or_image, camera: Camera, cols: int, rows: int, style: str = "hd"
     axes=True adds the X/Y/Z marker for a Scene in views of at least 40x14 (never for a flat image).
     hidden / highlight select input triangles (Model.tris indices, see Scene.select: a (start, stop)
     range, a list of ranges or a boolean mask): hidden ones are not drawn, highlighted ones are tinted
-    HIGHLIGHT_RGB in every style and mode. Both are ignored for a flat image."""
+    HIGHLIGHT_RGB in every style and mode. Both are ignored for a flat image.
+    Every frame's raster work is bounded (FRAME_PIXELS, FRAME_ROWS): when a frame hits the bound it
+    keeps the nearest triangles and comes back with Frame.partial = True."""
     if style not in STYLES:
         raise ValueError(f"unknown style {style!r}; choose one of {', '.join(STYLES)}")
     is_scene = isinstance(scene_or_image, Scene)
@@ -709,4 +768,5 @@ def draw(scene_or_image, camera: Camera, cols: int, rows: int, style: str = "hd"
         frame = _highlight(frame, px, (px.tri >= 0) & hl[np.maximum(px.tri, 0)], style, rows, cols)
     if axes and is_scene and cols >= AXES_MIN[0] and rows >= AXES_MIN[1]:
         frame = draw_axes(frame, camera, style)
+    frame.partial = bool(getattr(px, "partial", False))
     return frame
