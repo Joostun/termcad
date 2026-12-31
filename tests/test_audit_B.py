@@ -239,3 +239,97 @@ def test_detail_is_a_keyword_of_draw_and_accepted_for_flat_images():
     for detail in render.DETAILS:
         f = draw(img, Camera(), 40, 10, "ascii", detail=detail)
         assert (f.chars != " ").any() and f.partial is False
+
+
+# ---------------------------------------------------------------- review round 1: Scene memory, limit_input
+
+def test_scene_build_peak_memory_per_triangle():
+    """A 1M-triangle Scene (full + fast mesh) builds in under 450 bytes of process RSS per input triangle
+    on top of the input, measured inside a child killed at 1.5 GB (here, after making the torus warmed the
+    allocator: ~344 MB now, ~605 MB before review round 1)."""
+    peak, secs, failed, out = run_watched("""
+        import threading, time, gc
+        import numpy as np, psutil
+        from termcad.render import Scene
+        import bench
+        t = bench.torus(1000, 500)
+        gc.collect()
+        p = psutil.Process(); base = p.memory_info().rss; top = [base]; done = []
+        def poll():
+            while not done:
+                top[0] = max(top[0], p.memory_info().rss); time.sleep(0.003)
+        th = threading.Thread(target=poll); th.start()
+        s = Scene(t)
+        done.append(1); th.join()
+        print(s.full.n, s.fast.n, top[0] - base)
+    """)
+    assert not failed, f"child killed or failed (peak {peak / 2**20:.0f} MB)"
+    full, fast, build = map(int, out.split())
+    assert full == 1_000_000 and fast < 410_000
+    assert build < 450 * 1_000_000, f"Scene build peak +{build / 2**20:.0f} MB"
+
+
+def test_decimation_pieces_change_nothing(monkeypatch):
+    t = torus(120, 60)                                     # 14,400
+    monkeypatch.setattr(render, "MAX_TRIS", 3_000)
+    a = Scene(t)
+    monkeypatch.setattr(render, "DECIMATE_PIECE", 1_000)
+    b = Scene(t)
+    assert (a.fast.src == b.fast.src).all() and (a.fast.xyz == b.fast.xyz).all()
+    assert (a.fast.corner_normals == b.fast.corner_normals).all()
+
+
+def _index_colors(n):
+    i = np.arange(n)
+    return np.stack([i & 255, (i >> 8) & 255, (i >> 16) & 255], 1).astype(np.uint8)
+
+
+def test_limit_input_caps_and_keeps_colours_aligned(monkeypatch):
+    t = torus(80, 40) * 50 + 7                             # 6,400, in its own units
+    t[17, 1, 2] = np.nan                                   # one broken triangle
+    colors = _index_colors(len(t))
+    same = render.limit_input(t, colors)
+    assert same[0] is t and same[1] is colors and same[2] is None
+    monkeypatch.setattr(render, "INPUT_MAX_TRIS", 2_000)
+    out, c, warning = render.limit_input(t, colors)
+    assert 1_000 <= len(out) <= 2_000 and out.shape[1:] == (3, 3) and np.isfinite(out).all()
+    assert warning == f"Simplified from 6,400 to {len(out):,} triangles to fit in memory."
+    src = c[:, 0].astype(int) | c[:, 1].astype(int) << 8 | c[:, 2].astype(int) << 16
+    assert 17 not in src and (np.diff(src) > 0).all()
+    near = np.linalg.norm(out.mean(1) - t[src].mean(1), axis=1)
+    assert near.max() < 0.1 * np.ptp(t[np.isfinite(t).all((1, 2))].reshape(-1, 3), 0).max()   # same units
+    assert render.limit_input(t, None)[1] is None
+    scene = Scene(out, c)                                  # what the viewer then builds
+    assert scene.full.n == len(out)
+
+
+def test_limit_input_memory_is_a_small_multiple_of_the_input(monkeypatch):
+    import tracemalloc
+    t = torus(600, 500)                                    # 600k triangles, 43 MB
+    monkeypatch.setattr(render, "INPUT_MAX_TRIS", 50_000)
+    monkeypatch.setattr(render, "DECIMATE_PIECE", 1 << 17)
+    tracemalloc.start()
+    try:
+        base = tracemalloc.get_traced_memory()[0]
+        out, _, warning = render.limit_input(t, None)
+        peak = tracemalloc.get_traced_memory()[1] - base
+    finally:
+        tracemalloc.stop()
+    assert len(out) <= 50_000 and warning
+    assert peak < 0.8 * t.nbytes, f"limit_input peak {peak / 2**20:.0f} MB for a {t.nbytes / 2**20:.0f} MB input"
+
+
+def test_limit_input_src_maps_ranges(monkeypatch):
+    t = torus(80, 40)                                      # 6,400
+    t[5, 0, 0] = np.inf
+    colors = _index_colors(len(t))
+    assert render.limit_input_src(t, colors)[2:] == (None, None)
+    monkeypatch.setattr(render, "INPUT_MAX_TRIS", 1_500)
+    out, c, warning, src = render.limit_input_src(t, colors)
+    assert warning and len(src) == len(out) <= 1_500 and src.dtype.kind == "i"
+    assert (np.diff(src) > 0).all() and 5 not in src
+    assert (src == (c[:, 0].astype(int) | c[:, 1].astype(int) << 8 | c[:, 2].astype(int) << 16)).all()
+    a, b = np.searchsorted(src, (1_000, 3_000))           # a tree node's range, remapped
+    assert ((src[a:b] >= 1_000) & (src[a:b] < 3_000)).all() and b - a > 0
+    plain = render.limit_input(t, colors)
+    assert len(plain) == 3 and (plain[0] == out).all() and (plain[1] == c).all()

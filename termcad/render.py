@@ -44,7 +44,13 @@ COLOR_MODES = ("off", "file", "direction", "solid")
 DEFAULT_SOLID = (255, 136, 0)
 RAMP = np.array(list(".,-~:;=!*#$@"))
 MAX_TRIS = 400_000         # the moving ("fast") mesh is decimated to about this many triangles
-FULL_MAX_TRIS = 2_000_000  # the "full" mesh too, above this (bounds Scene memory, ~250 B per triangle)
+FULL_MAX_TRIS = 1_500_000  # the "full" mesh too, above this
+DECIMATE_PIECE = 1 << 20   # _decimate snaps this many triangles at a time
+INPUT_MAX_TRIS = 1_500_000  # limit_input's cap (run in the loader process, so the viewer never gets more)
+# Scene memory (measured on macOS, 1M / 1.5M-triangle tori): it keeps ~200 bytes per full-mesh triangle,
+# plus ~85 MB for the fast mesh when the input is above MAX_TRIS, and its build peaks at ~460 bytes per
+# input triangle of process RSS (1M: +458 MB; 1.5M: +680 MB). macOS keeps freed memory for reuse, so the
+# process stays near that peak. At INPUT_MAX_TRIS the input array (108 MB) plus the build stay under 1 GB.
 DETAILS = ("fast", "full")
 # Raster work bounds: memory per piece and work per frame stay fixed however much the triangles cover
 # (thousands of stacked sheets, a few huge triangles zoomed far in). A frame that hits FRAME_* keeps the
@@ -100,19 +106,25 @@ class Mesh:
     src[i] is the index in the input `tris` of drawn triangle i (after decimation: of the original
     triangle it was kept from), so ranges of Model.tris map onto drawn triangles (see select)."""
 
-    def __init__(self, v, c, src, n_src):
-        n = np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0])
+    def __init__(self, xyz, c, src, n_src):
+        """xyz: (3, n, 3) contiguous x, y, z of each corner, kept as is (not copied) when every
+        triangle is non-degenerate; c: (n, 3) uint8 colours or None; src: (n,) input indices."""
+        n = _face_cross(xyz)
         length = np.linalg.norm(n, axis=1)
         good = length > 1e-12
-        v = v[good]
+        if good.all():
+            n /= length[:, None]
+        else:
+            xyz, n, length, src = xyz[:, good], n[good] / length[good, None], length[good], src[good]
+            c = None if c is None else c[good]
         self.n_src = n_src
-        self.normals = n[good] / length[good, None]
-        del n
-        self.colors = None if c is None else _readable(c[good])  # (n, 3) float, never near black
-        self.n = len(v)
-        self.corner_normals, self.points = _corner_normals(v, self.normals, length[good])
-        self.xyz = np.ascontiguousarray(v.transpose(2, 0, 1))   # (3, n, 3): x, y, z of each corner
-        self.src = src[good]
+        self.xyz = xyz                                    # (3, n, 3): x, y, z of each corner
+        self.normals = n
+        self.n = xyz.shape[1]
+        self.corner_normals, self.points = _corner_normals(xyz, n, length)
+        del length
+        self.colors = None if c is None else _readable(c)  # (n, 3) float, never near black
+        self.src = src
         self._masks = {}                                  # "hidden"/"highlight" -> (selection, mask)
 
     @property
@@ -168,25 +180,32 @@ class Scene:
         c = None if colors is None else np.asarray(colors, np.uint8).reshape(-1, 3)
         self.n_src = len(v)
         ok = np.isfinite(v).all(axis=(1, 2))
-        v = v[ok]
-        c = None if c is None else c[ok]
         src = np.flatnonzero(ok)
+        if len(src) < len(v):
+            v = v[ok]
+            c = None if c is None else c[ok]
+        del ok
+        # Centred and scaled into the unit sphere, written straight into the (3, n, 3) layout one axis at a
+        # time, so the build never holds more than the input and one normalised copy of it.
+        xyz = np.empty((3, len(v), 3))
         if len(v):
-            lo, hi = v.reshape(-1, 3).min(0), v.reshape(-1, 3).max(0)
-            centre = (lo + hi) / 2
-            radius = np.sqrt(((v.reshape(-1, 3) - centre) ** 2).sum(1).max())
-            v -= centre
-            v /= radius if radius > 0 else 1.0
+            centre, radius = _sphere(v)
+            for a in range(3):
+                np.subtract(v[..., a], centre[a], out=xyz[a])
+                xyz[a] /= radius if radius > 0 else 1.0
+        del v
         self.fast = None
-        if len(v) > MAX_TRIS:                             # the moving mesh, decimated as it always was
-            fv, sel = _decimate(v, MAX_TRIS)
-            self.fast = Mesh(fv, None if c is None else c[sel], src[sel], self.n_src)
+        if xyz.shape[1] > MAX_TRIS:                       # the moving mesh, decimated as it always was
+            fv, sel = _decimate(xyz.transpose(1, 2, 0), MAX_TRIS)
+            self.fast = Mesh(_layout(fv), None if c is None else c[sel], src[sel], self.n_src)
             del fv
-        if len(v) > FULL_MAX_TRIS:
-            v, sel = _decimate(v, FULL_MAX_TRIS)
+        if xyz.shape[1] > FULL_MAX_TRIS:
+            fv, sel = _decimate(xyz.transpose(1, 2, 0), FULL_MAX_TRIS)
+            xyz = _layout(fv)
+            del fv
             c = None if c is None else c[sel]
             src = src[sel]
-        self.full = Mesh(v, c, src, self.n_src)
+        self.full = Mesh(xyz, c, src, self.n_src)
         if self.fast is None:
             self.fast = self.full
 
@@ -210,6 +229,85 @@ class Scene:
         return self.mesh(detail).select(sel, slot)
 
 
+def _sphere(v):
+    """Bounding-box centre of (n, 3, 3) finite corners (n > 0) and the radius about it that holds them all,
+    one axis and DECIMATE_PIECE triangles at a time (min / max are exact, so pieces change nothing)."""
+    step = DECIMATE_PIECE
+    lo = np.array([min(v[i:i + step, :, a].min() for i in range(0, len(v), step)) for a in range(3)])
+    hi = np.array([max(v[i:i + step, :, a].max() for i in range(0, len(v), step)) for a in range(3)])
+    centre = (lo + hi) / 2
+    far = 0.0
+    for i in range(0, len(v), step):
+        r2 = None
+        for a in range(3):
+            d = v[i:i + step, :, a] - centre[a]
+            d *= d
+            r2 = d if r2 is None else np.add(r2, d, out=r2)
+        far = max(far, r2.max())
+    return centre, np.sqrt(far)
+
+
+def limit_input(tris, colors=None):
+    """At most INPUT_MAX_TRIS triangles of a loaded mesh: (tris, colors, warning); see limit_input_src."""
+    return limit_input_src(tris, colors)[:3]
+
+
+def limit_input_src(tris, colors=None):
+    """At most INPUT_MAX_TRIS triangles of a loaded mesh: (tris, colors, warning, src).
+
+    Unchanged (the same objects, warning None) when tris has at most INPUT_MAX_TRIS triangles. Otherwise
+    non-finite triangles are dropped and the rest decimated like Scene's meshes (vertices snapped to a grid
+    and moved to the mean of their cell, in the input's own units), colours kept aligned, and warning
+    says so. src is None when nothing changed, else the sorted indices in tris of the kept triangles,
+    which come out in input order (so a (start, stop) range of input triangles maps to
+    np.searchsorted(src, (start, stop))). Meant for the loader process, before the mesh reaches the
+    viewer: it holds the input, a float32 copy (half its size), pieces of DECIMATE_PIECE triangles and
+    the result."""
+    v = np.asarray(tris)
+    n = v.size // 9 if v.ndim else 0
+    if n <= INPUT_MAX_TRIS:
+        return tris, colors, None, None
+    v = np.asarray(v, np.float64).reshape(-1, 3, 3)
+    keep = np.empty(len(v), bool)
+    for i in range(0, len(v), DECIMATE_PIECE):
+        keep[i:i + DECIMATE_PIECE] = np.isfinite(v[i:i + DECIMATE_PIECE]).all(axis=(1, 2))
+    kept = None
+    if not keep.all():
+        kept = np.flatnonzero(keep)
+        v = v[keep]
+    del keep
+    if len(v) == 0:
+        out, sel = np.zeros((0, 3, 3)), np.zeros(0, np.int64)
+    else:
+        centre, radius = _sphere(v)
+        out, sel = _decimate(v, INPUT_MAX_TRIS, centre, radius)
+        if len(out) > INPUT_MAX_TRIS:                     # never expected; the cap is a promise
+            pick = np.linspace(0, len(out) - 1, INPUT_MAX_TRIS).astype(np.int64)
+            out, sel = out[pick], sel[pick]
+    del v
+    if kept is not None:
+        sel = kept[sel]
+    c = None if colors is None else np.asarray(colors).reshape(-1, 3)[sel]
+    return out, c, f"Simplified from {n:,} to {len(out):,} triangles to fit in memory.", sel
+
+
+def _layout(v):
+    """(n, 3, 3) corners -> contiguous (3, n, 3) x, y, z of each corner."""
+    return np.ascontiguousarray(v.transpose(2, 0, 1))
+
+
+def _face_cross(xyz):
+    """(n, 3) unnormalised face normals (edge 0->1 x edge 0->2) from the (3, n, 3) layout; the same
+    numbers as np.cross on (n, 3, 3) corners, without its (n, 3) temporaries."""
+    e1 = [c[:, 1] - c[:, 0] for c in xyz]
+    e2 = [c[:, 2] - c[:, 0] for c in xyz]
+    n = np.empty((xyz.shape[1], 3))
+    for a, (p, q) in enumerate(((1, 2), (2, 0), (0, 1))):
+        np.multiply(e1[p], e2[q], out=n[:, a])
+        n[:, a] -= e1[q] * e2[p]
+    return n
+
+
 def _frozen(sel):
     """A copy of a range selection that later edits to the caller's list cannot change."""
     if len(sel) == 2 and np.isscalar(sel[0]):
@@ -226,88 +324,143 @@ def _mix(x):
     return x ^ (x >> np.uint64(31))
 
 
-def _corner_normals(v, fn, weight):
+def _corner_normals(xyz, fn, weight):
     """(n, 3, 3) unit normal per triangle corner, on the same side as its face normal, and the unique
     vertices. Corners are welded by exact position; the vertex normal is the area-weighted mean of its
     faces (each first turned to agree with the others, as winding is often inconsistent); a corner whose
-    face bends more than SMOOTH_COS away from that keeps the face normal, so boxes stay flat-shaded."""
-    if len(v) == 0:
+    face bends more than SMOOTH_COS away from that keeps the face normal, so boxes stay flat-shaded.
+    xyz: (3, n, 3) corners; fn: (n, 3) unit face normals; weight: (n,) face areas (any common scale)."""
+    nc = 3 * xyz.shape[1]
+    if nc == 0:
         return np.zeros((0, 3, 3)), np.zeros((0, 3))
-    flat = v.reshape(-1, 3) + 0.0                         # + 0.0 turns -0.0 into 0.0 before hashing
-    bits = np.ascontiguousarray(flat).view(np.uint64)
-    key = _mix(_mix(_mix(bits[:, 0]) + bits[:, 1]) + bits[:, 2])   # 64-bit hash; collisions ~n^2/2^65
-    del bits
+    # 64-bit hash of each corner's exact position (+ 0.0 turns -0.0 into 0.0); collisions ~n^2/2^65.
+    key = None
+    for a in range(3):
+        bits = (xyz[a].reshape(-1) + 0.0).view(np.uint64)
+        key = _mix(bits) if key is None else _mix(key + bits)
+        del bits
     # Corners sorted by vertex (stable, so a vertex's corners stay in index order and are contiguous);
     # vid = vertex of each corner, first = its first corner (what np.unique would give, in one sort).
     order = np.argsort(key, kind="stable")
     sk = key[order]
     del key
-    head = np.empty(len(sk), bool)
+    head = np.empty(nc, bool)
     head[0] = True
     np.not_equal(sk[1:], sk[:-1], out=head[1:])
     del sk
-    points = flat[order[head]]
-    nc = len(flat)
-    del flat
-    vid = np.empty(nc, np.int64)
-    vid[order] = np.cumsum(head) - 1
+    first = order[head]
+    points = np.stack([xyz[a].reshape(-1)[first] + 0.0 for a in range(3)], 1)
+    del first
+    idx = np.int32 if nc < 2**31 else np.int64           # corner indices: half the memory
+    order = order.astype(idx)
+    vid = np.empty(nc, idx)
+    vid[order] = np.cumsum(head, dtype=idx) - 1
     del head
     # Pair every corner with every corner at the same vertex and sum the area-weighted normals of the
     # faces that bend less than SMOOTH_COS from it, turned to its side. Vertices with very many faces
-    # (big fans) keep face normals; pieces bound memory (a corner's pairs never straddle two pieces, so
+    # (big fans) keep face normals; pieces of 32k corners bound memory (a corner's pairs never straddle two pieces, so
     # the sums do not depend on the piece size). Face-level arrays: corner c belongs to face c // 3.
-    fx, fy, fz = (np.ascontiguousarray(fn[:, a]) for a in range(3))
-    deg = np.bincount(vid)
-    start = np.cumsum(deg) - deg
-    cdeg = deg[vid[order]]
-    cstart = start[vid[order]]
-    del vid, deg, start
-    face = order // 3
-    ok = np.flatnonzero((cdeg > 1) & (cdeg <= 96))
+    fx, fy, fz = (fn[:, a] for a in range(3))
+    deg = np.bincount(vid).astype(idx)
+    start = np.cumsum(deg, dtype=idx) - deg
+    vs = vid[order]
+    del vid
+    cdeg, cstart = deg[vs], start[vs]
+    del vs, deg, start
+    ok = np.flatnonzero((cdeg > 1) & (cdeg <= 96)).astype(idx)
     acc = np.zeros((nc, 3))
-    bounds = np.searchsorted(np.cumsum(cdeg[ok]), np.arange(1, 1 + (cdeg[ok].sum() >> 19)) << 19)
-    for part in np.split(ok, bounds):
+    for part in np.split(ok, np.arange(1 << 15, len(ok), 1 << 15)):   # <= 96 pairs per corner
         if len(part) == 0:
             continue
         own, k = _expand(cdeg[part])
-        mine = part[own]
-        i, fi, fj = order[mine], face[mine], face[cstart[mine] + k]
-        del own, k, mine
+        mine = part[own]                                  # sorted position of each pair's own corner
+        fi, fj = order[mine] // 3, order[cstart[mine] + k] // 3
+        del own, k
         dot = fx[fi] * fx[fj]
         dot += fy[fi] * fy[fj]
         dot += fz[fi] * fz[fj]
         use = np.abs(dot) >= SMOOTH_COS
-        i, fj = i[use], fj[use]
+        mine, fj = mine[use], fj[use]
         sw = np.sign(dot[use]) * weight[fj]
         del dot, use, fi
+        # The piece's own corners are the sorted positions part[0]..part[-1]: sum there, then scatter.
+        lo, hi = int(part[0]), int(part[-1]) + 1
+        mine -= lo
+        corners = order[lo:hi]
         for axis, f in enumerate((fx, fy, fz)):
-            acc[:, axis] += np.bincount(i, f[fj] * sw, nc)
-    del order, face, cdeg, cstart, ok
-    length = np.linalg.norm(acc, axis=1)
-    good = length > 1e-12
-    cn = acc                                              # in place: the smoothed normal, or else
-    cn[good] /= length[good, None]                        # the corner's face normal
-    flat_corners = np.flatnonzero(~good)
+            acc[corners, axis] += np.bincount(mine, f[fj] * sw, hi - lo)
+    del order, cdeg, cstart, ok
+    # In place and without (nc, 3) temporaries: |acc| (the same sums as np.linalg.norm), the smoothed
+    # normal where it is long enough, else the corner's face normal.
+    length = acc[:, 0] * acc[:, 0]
+    length += acc[:, 1] * acc[:, 1]
+    length += acc[:, 2] * acc[:, 2]
+    np.sqrt(length, out=length)
+    flat_corners = np.flatnonzero(~(length > 1e-12))
+    length[flat_corners] = 1.0
+    cn = acc
+    cn /= length[:, None]
+    del length
     cn[flat_corners] = fn[flat_corners // 3]
     return cn.reshape(-1, 3, 3), points
 
 
-def _decimate(v, target):
-    """Snap vertices to an adaptive grid and drop collapsed/duplicate triangles so about `target` remain."""
-    area = 0.5 * np.linalg.norm(np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0]), axis=1).sum()
-    v32 = v.astype(np.float32)
+def _decimate(v, target, centre=None, radius=None):
+    """Snap vertices to an adaptive grid and drop collapsed/duplicate triangles so about `target` remain.
+    v: (n, 3, 3) corners (any layout), in the unit sphere, or raw with that sphere's centre and radius
+    given (then the result is in v's own units). Returns the new (m, 3, 3) corners and the index in v
+    of the triangle each was kept from (ascending). Holds a float32 copy of v (36 bytes per triangle)
+    and works on pieces of DECIMATE_PIECE triangles beyond that."""
+    piece = DECIMATE_PIECE
+    if centre is None:
+        area = 0.5 * np.linalg.norm(np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0]), axis=1).sum()
+        v32 = v.astype(np.float32)
+    else:
+        v32 = np.empty(v.shape, np.float32)
+        area = 0.0
+        for a0 in range(0, len(v), piece):
+            part = v32[a0:a0 + piece]
+            for a in range(3):
+                part[..., a] = (v[a0:a0 + piece, :, a] - centre[a]) / (radius if radius > 0 else 1.0)
+            cross = _face_cross(part.transpose(2, 0, 1))
+            area += 0.5 * np.sqrt((cross * cross).sum(1)).sum()
+            del cross
 
-    def snap(h):
-        k = np.floor(v32 * np.float32(1 / h)).astype(np.int64) + int(2 / h) + 2
+    def snap(h, keys=False):
+        """Surviving-triangle count at cell size h; keys=True: (their indices, their corner keys)."""
+        inv, off = np.float32(1 / h), int(2 / h) + 2
         size = int(4 / h) + 6                            # keys fit in int64 for h > ~1e-6
-        key = k[..., 0] + size * (k[..., 1] + size * k[..., 2])
-        keep = (key[:, 0] != key[:, 1]) & (key[:, 1] != key[:, 2]) & (key[:, 0] != key[:, 2])
-        return k, key, keep
+        count, sels, kept = 0, [], []
+        for a0 in range(0, len(v32), piece):
+            part = v32[a0:a0 + piece]
+            key = None                                    # k0 + size * (k1 + size * k2), one axis at a time
+            for a in (2, 1, 0):
+                f = part[..., a] * inv
+                np.floor(f, out=f)
+                k = f.astype(np.int64)
+                del f
+                k += off
+                if key is None:
+                    key = k
+                else:
+                    key *= size
+                    key += k
+                del k
+            keep = (key[:, 0] != key[:, 1]) & (key[:, 1] != key[:, 2]) & (key[:, 0] != key[:, 2])
+            if keys:
+                sels.append(np.flatnonzero(keep) + a0)
+                kept.append(key[keep])
+            else:
+                count += int(keep.sum())
+        if keys:
+            return (np.concatenate(sels), np.concatenate(kept)) if sels else \
+                (np.zeros(0, np.int64), np.zeros((0, 3), np.int64))
+        return count
 
     h = max(np.sqrt(2 * area / target), 1e-5)            # ~2 surviving triangles per surface cell
     lo = hi = None                                        # lo: too many survive, hi: few enough
     for _ in range(40):
-        count = int(snap(h)[2].sum())
+        count = snap(h)
         if count > target:
             lo = h
         else:
@@ -319,21 +472,20 @@ def _decimate(v, target):
         if lo is None or hi is None:
             break
         mid = np.sqrt(lo * hi)
-        if snap(mid)[2].sum() > target:
+        if snap(mid) > target:
             lo = mid
         else:
             hi = mid
     h = hi if hi is not None else h
-    _, key, keep = snap(h)
-    sel = np.flatnonzero(keep)
-    key = key[keep]
+    sel, key = snap(h, keys=True)
+    del v32
     _, first = np.unique(np.sort(key, axis=1), axis=0, return_index=True)
     first.sort()
     key = key[first]
     # Each surviving vertex moves to the mean of the original vertices in its cell, not the cell centre,
     # so curved surfaces stay smooth instead of turning into staircase facets.
     cells, inv = np.unique(key.ravel(), return_inverse=True)
-    src = v[keep][first].reshape(-1, 3)
+    src = v[sel[first]].reshape(-1, 3)
     count = np.bincount(inv, minlength=len(cells))
     mean = np.stack([np.bincount(inv, src[:, i], len(cells)) for i in range(3)], 1) / count[:, None]
     return mean[inv].reshape(-1, 3, 3), sel[first]
