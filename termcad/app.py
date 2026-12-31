@@ -32,7 +32,7 @@ import numpy as np
 from rich.segment import Segment
 from rich.style import Style
 from rich.text import Text
-from textual import events, work
+from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.message import Message
@@ -105,7 +105,11 @@ COL_W = 30  # width of the left column in the two-column panel
 # half as far as a row: the same hand movement turns the same amount either way.
 DRAG_YAW = 1.5
 DRAG_PITCH = 3.0
-SETTLE = 0.2      # seconds after the last move input: the one full-detail frame
+LOAD_JOIN = 0.1   # seconds run() waits, on the way out, for a cancelled load to finish
+# Seconds after the last move input before the one full-detail frame. Longer than the OS key-repeat
+# delay (macOS ~375 ms, Windows 500 ms by default), so holding an arrow draws no full frame before the
+# first repeat.
+SETTLE = 0.6
 ARROW_STEP = 5    # degrees per arrow tap
 BIG_STEP = 45     # shift+arrow
 FINE_STEP = 1     # ctrl+arrow (macOS Terminal/iTerm2 option+←/→ arrive as ctrl+←/→ too) or alt+arrow
@@ -210,12 +214,45 @@ def parse_path(text: str) -> Path | None:
     return Path(s).expanduser() if s else None
 
 
-def supported_files(folder: Path) -> list[Path]:
+MAX_ENTRIES = 20_000   # entries read from one folder for completion and [ ] browsing
+_listing: dict[str, tuple[int, list[tuple[str, bool, bool]]]] = {}   # folder -> (mtime, entries)
+
+
+def folder_entries(folder: Path) -> list[tuple[str, bool, bool]]:
+    """(name, is folder, is a supported file) for up to MAX_ENTRIES entries, sorted by lower-case name. Kept until
+    the folder's modification time changes, so typing in /open reads a big folder once, not per key."""
     try:
-        files = [p for p in folder.iterdir() if p.suffix.lower() in EXTENSIONS and p.is_file()]
+        key = os.path.abspath(folder)
+        mtime = os.stat(key).st_mtime_ns
+    except (OSError, ValueError):
+        return []
+    hit = _listing.get(key)
+    if hit is not None and hit[0] == mtime:
+        return hit[1]
+    out = []
+    try:
+        with os.scandir(key) as it:
+            for e in it:
+                if len(out) >= MAX_ENTRIES:
+                    break
+                try:
+                    is_dir = e.is_dir()
+                    ok = (not is_dir and os.path.splitext(e.name)[1].lower() in EXTENSIONS
+                          and e.is_file())
+                except OSError:
+                    continue
+                out.append((e.name, is_dir, ok))
     except OSError:
         return []
-    return sorted(files, key=lambda p: p.name.lower())
+    out.sort(key=lambda x: x[0].lower())
+    if len(_listing) >= 16:
+        _listing.pop(next(iter(_listing)))
+    _listing[key] = (mtime, out)
+    return out
+
+
+def supported_files(folder: Path) -> list[Path]:
+    return [folder / name for name, _, ok in folder_entries(folder) if ok]
 
 
 def frame_to_strips(frame) -> list[Strip]:
@@ -287,16 +324,11 @@ def path_matches(arg: str) -> tuple[str, str, list[str]]:
     cut = max(arg.rfind("/"), arg.rfind("\\") if os.name == "nt" else -1) + 1
     head, tail = arg[:cut], arg[cut:]
     folder = Path(os.path.expanduser(head)) if head else Path(".")
-    try:
-        entries = sorted(folder.iterdir(), key=lambda p: p.name.lower())
-    except OSError:
-        return head, tail, []
     hidden = tail.startswith(".")
     names = [
-        p.name + ("/" if p.is_dir() else "")
-        for p in entries
-        if p.name.startswith(tail) and (hidden or not p.name.startswith("."))
-        and (p.is_dir() or p.suffix.lower() in EXTENSIONS)
+        name + ("/" if is_dir else "")
+        for name, is_dir, ok in folder_entries(folder)
+        if (is_dir or ok) and name.startswith(tail) and (hidden or not name.startswith("."))
     ]
     return head, tail, names
 
@@ -406,7 +438,8 @@ class View(Widget, can_focus=True):
     def on_resize(self, event: events.Resize) -> None:
         if self.app.tree_pref is None:      # the panel opens / closes by itself with the terminal width
             self.app.update_tree_panel()
-        self.app.refit()
+        if (event.size.width, event.size.height) != self.app._drawn_size:
+            self.app.refit()                # not when a frame was already drawn at this size
 
     def on_key(self, event: events.Key) -> None:
         focused = self.screen.focused
@@ -506,11 +539,26 @@ class Termcad(App):
         self._drawn_fast = False   # the last frame used the simplified mesh: one full frame is owed
         self._settle_timer = None
         self._detail_fn = self._detail_ok = None
+        self._drawn_size = None    # (cols, rows) of the last frame drawn
 
     def exit(self, *args, **kwargs) -> None:
-        """q, /quit and Ctrl+C: stop a running load first, so the process need not wait for it."""
+        """q, /quit and Ctrl+C: stop a running load first, so its loader child is stopped too."""
         self.cancel_load(quiet=True)
         super().exit(*args, **kwargs)
+
+    async def _shutdown(self) -> None:
+        # Every way out, a crash included, stops a running load.
+        self.cancel_load(quiet=True)
+        await super()._shutdown()
+
+    def run(self, *args, **kwargs):
+        try:
+            return super().run(*args, **kwargs)
+        finally:
+            self.cancel_load(quiet=True)
+            t = getattr(self, "_load_thread", None)
+            if t is not None:
+                t.join(LOAD_JOIN)   # a moment for a cancelled load to stop its child; never longer
 
     def compose(self) -> ComposeResult:
         header = Static("no file", id="header")
@@ -561,6 +609,7 @@ class Termcad(App):
             if self.pivot is not None and self.scene is not None:
                 self.camera.pan_x, self.camera.pan_y = render.pan_to(self.pivot, self.camera, cols, rows)
             self._drawn_highlight = self.highlight()
+            self._drawn_size = (cols, rows)
             fast = self._takes_detail() and not self._full_next
             self._full_next = False
             extra = {"detail": "fast" if fast else "full"} if self._takes_detail() else {}
@@ -939,7 +988,11 @@ class Termcad(App):
         self.generation += 1
         self._cancel = threading.Event()
         self.say(f"loading {path.name} …  (Esc cancels)")
-        self._load(path, self.generation, self._cancel, convert_big)
+        # A daemon thread, not a Textual worker: those run in asyncio's default executor, which is joined
+        # at exit, so quitting would wait for a Scene build that cannot be cancelled.
+        self._load_thread = threading.Thread(target=self._load, name="termcad-load", daemon=True,
+                                             args=(path, self.generation, self._cancel, convert_big))
+        self._load_thread.start()
 
     def cancel_load(self, quiet: bool = False) -> bool:
         """Stop the running load, if any; the part on screen stays. Returns True if one was running."""
@@ -952,7 +1005,6 @@ class Termcad(App):
             self.say("Load cancelled.")
         return True
 
-    @work(thread=True, group="load")
     def _load(self, path: Path, gen: int, cancel: threading.Event, convert_big: bool = False) -> None:
         try:
             model = load(path, cancel=cancel, convert_big=True) if convert_big else load(path, cancel=cancel)

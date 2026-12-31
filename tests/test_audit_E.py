@@ -62,6 +62,27 @@ FEVIL = EVIL.replace("/", "")                                          # the sam
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
+def add_file(monkeypatch, folder: Path, name: str) -> None:
+    """Create an empty file. Windows refuses control characters in file names: there the folder
+    listing is made to report the name instead, so the same code paths are tested."""
+    import os
+    import sys
+    no_such_names = sys.platform == "win32" or os.environ.get("TERMCAD_TEST_AS_WINDOWS")   # the latter: try it here
+    if not no_such_names or not CONTROL.search(name):
+        (folder / name).write_bytes(b"")
+        return
+    real = app_mod.folder_entries
+
+    def entries(f):
+        out = list(real(f))
+        if Path(f).resolve() == folder.resolve():
+            out.append((name, False, True))
+            out.sort(key=lambda x: x[0].lower())
+        return out
+
+    monkeypatch.setattr(app_mod, "folder_entries", entries)
+
+
 def screen_text(app) -> str:
     strips = app.screen._compositor.render_strips()
     return "\n".join("".join(seg.text for seg in s) for s in strips)
@@ -112,7 +133,7 @@ async def test_file_text_is_cleaned_and_literal_everywhere(fr, monkeypatch, tmp_
         assert "second line" not in status(app)                      # still only the first line
         # completion list: file names with control characters and markup
         for n in (f"a{FEVIL}.stl", "a[b]c.stl", "a[x].stl"):
-            (tmp_path / n).write_bytes(b"")
+            add_file(monkeypatch, tmp_path, n)
         await pilot.press("slash")
         prompt = app.query_one("Prompt")
         prompt.value = f"/open {tmp_path}/a"
@@ -124,8 +145,8 @@ async def test_file_text_is_cleaned_and_literal_everywhere(fr, monkeypatch, tmp_
         assert_safe(screen_text(app))
 
 
-def test_completion_never_suggests_a_name_with_control_characters(tmp_path):
-    (tmp_path / f"z{FEVIL}.stl").write_bytes(b"")
+def test_completion_never_suggests_a_name_with_control_characters(tmp_path, monkeypatch):
+    add_file(monkeypatch, tmp_path, f"z{FEVIL}.stl")
     assert app_mod.complete_path(f"{tmp_path}/z", "/open ") is None
     (tmp_path / "y[b].stl").write_bytes(b"")
     assert app_mod.complete_path(f"{tmp_path}/y", "/open ") == f"/open {tmp_path}/y[b].stl"
@@ -208,10 +229,10 @@ def dr(monkeypatch):
     return r
 
 
-async def quiet(pilot, r, seconds=0.6):
+async def quiet(pilot, r, seconds=None):
     """Wait past the settle delay; return the frames drawn meanwhile."""
     n = len(r.details)
-    await pilot.pause(seconds)
+    await pilot.pause(app_mod.SETTLE + 0.4 if seconds is None else seconds)
     return r.details[n:]
 
 
@@ -298,3 +319,136 @@ async def test_renderer_without_detail_is_called_as_before(fr):
         assert fr.draws - n == 1
         await pilot.pause(0.6)
         assert fr.draws - n == 1                                         # every frame is full: no settle
+
+
+# ---- review round 1 -------------------------------------------------------------------------
+def test_copies_in_different_configurations_are_separate_rows():
+    def bolt(i, cfg, size):
+        return Node(f"Bolt-{i}", kind="component", type="part", tris=(i, i + 1),
+                    details={"file": "Bolt.SLDPRT", "configuration": cfg, "bbox mm": f"0 0 0 .. 6 {size} 6",
+                             "position mm": f"{i} 0 0", "rotation": "1 0 0 / 0 1 0 / 0 0 1"})
+    rows = group([bolt(0, "M6x20", 20), bolt(1, "M6x80", 80), bolt(2, "M6x80", 80)], 0, None)
+    assert [r.label() for r in rows] == ["Bolt-0", "Bolt x2"]       # placement alone does not split copies
+    assert rows[1].node.details["configuration"] == "M6x80"
+    assert "M6x20" in details_text(rows[0]).plain
+
+
+def test_details_list_only_a_few_copies_each_short():
+    base = "A" * 4000
+    rows = group([Node(f"{base}-{i}", kind="component", tris=(0, 1)) for i in range(300)], 0, None)
+    assert len(rows) == 1 and rows[0].count == 300
+    text = details_text(rows[0]).plain
+    assert len(text) < 6000, len(text)                       # was 300 x 4000 characters
+    assert "and 280 more" in text
+    big = Node("n", details={f"k{i}" + "K" * 5000: "V" * 100_000 for i in range(500)})
+    text = details_text(group([big], 0, None)[0]).plain
+    assert len(text) < 40 * 800 and "and 460 more details" in text
+
+
+def test_folder_listing_is_read_once_per_change_and_capped(tmp_path, monkeypatch):
+    import os
+    for i in range(30):
+        (tmp_path / f"p{i:02d}.stl").write_bytes(b"")
+    (tmp_path / "sub").mkdir()
+    calls = []
+    real = os.scandir
+
+    def counting(p):
+        calls.append(p)
+        return real(p)
+
+    monkeypatch.setattr(app_mod.os, "scandir", counting)
+    app_mod._listing.clear()
+    head, tail, names = app_mod.path_matches(f"{tmp_path}/p1")
+    assert names == [f"p1{i}.stl" for i in range(10)]
+    app_mod.path_matches(f"{tmp_path}/p")
+    assert len(app_mod.supported_files(tmp_path)) == 30
+    assert app_mod.complete_path(f"{tmp_path}/s", "/open ") == f"/open {tmp_path}/sub/"
+    assert len(calls) == 1                                    # one read of the folder for all of them
+    (tmp_path / "p99.stl").write_bytes(b"")
+    os.utime(tmp_path, ns=(1, 10**18))                        # the folder changed
+    assert "p99.stl" in app_mod.path_matches(f"{tmp_path}/p9")[2]
+    assert len(calls) == 2
+    monkeypatch.setattr(app_mod, "MAX_ENTRIES", 10)
+    app_mod._listing.clear()
+    assert len(app_mod.supported_files(tmp_path)) <= 10       # a huge folder is read only so far
+
+
+async def test_one_folder_read_per_keystroke_in_the_prompt(fr, tmp_path, monkeypatch):
+    import os
+    for i in range(5):
+        (tmp_path / f"p{i}.stl").write_bytes(b"")
+    calls = []
+    real = os.scandir
+    monkeypatch.setattr(app_mod.os, "scandir", lambda p: calls.append(p) or real(p))
+    app_mod._listing.clear()
+    app = Termcad()
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.press("slash")
+        prompt = app.query_one("Prompt")
+        prompt.value = f"/open {tmp_path}/"
+        await pilot.pause()
+        await pilot.pause()
+        for ch in "p":
+            await pilot.press(ch)
+        await pilot.pause()
+        assert len(calls) == 1
+
+
+async def test_quit_does_not_wait_for_a_scene_build(monkeypatch):
+    r = FakeRender()
+    building = threading.Event()
+
+    def slow_scene(tris, colors=None):            # building a Scene cannot be cancelled
+        building.set()
+        time.sleep(3)
+        return SimpleNamespace(n=len(tris))
+
+    r.Scene = slow_scene
+    monkeypatch.setattr(app_mod, "render", r)
+    monkeypatch.setattr(app_mod, "load", fake_load)
+    app = Termcad("part.stl")
+    async with app.run_test(size=(100, 30)) as pilot:
+        assert building.wait(5)
+        t0 = time.monotonic()
+        await pilot.press("q")
+    assert time.monotonic() - t0 < 1.0
+    t = app._load_thread
+    assert t.daemon and t.is_alive()              # left behind: the process exits without it
+
+
+async def test_a_crash_during_a_load_cancels_it(monkeypatch):
+    seen = {}
+
+    def slow_load(path, cancel=None, **opts):
+        seen["cancel"] = cancel
+        cancel.wait(10)
+        raise LoadError("Load cancelled.")
+
+    monkeypatch.setattr(app_mod, "render", FakeRender())
+    monkeypatch.setattr(app_mod, "load", slow_load)
+    app = Termcad("slow.3mf")
+    with pytest.raises(ZeroDivisionError):
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            assert "cancel" in seen
+            app.call_later(lambda: 1 / 0)
+            await pilot.pause(0.5)
+    assert seen["cancel"].is_set()
+
+
+@pytest.mark.parametrize("initial", [0.375, 0.5])       # macOS and Windows default key-repeat delays
+async def test_holding_a_key_with_os_repeat_delay_draws_no_full_frame(dr, initial):
+    app = Termcad("part.stl")
+    async with app.run_test(size=(80, 30)) as pilot:
+        await settle(app, pilot)
+        n = len(dr.details)
+        await pilot.press("right")                       # key down
+        await pilot.pause(initial)                       # the OS waits before repeating
+        for _ in range(20):                              # then repeats every 33 ms
+            await pilot.press("right")
+            await pilot.pause(0.033)
+        held = dr.details[n:]
+        assert held and set(held) == {"fast"}, held
+        assert await quiet(pilot, dr) == ["full"]         # released: exactly one full frame
+        assert await quiet(pilot, dr, 1.0) == []
