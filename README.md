@@ -4,7 +4,7 @@ View CAD parts in your terminal, in high-definition braille or as ASCII art. Ope
 
 ## Install
 
-Python 3.11 or newer.
+Python 3.11 or newer (tested on 3.12; CI is set up to test 3.11 too) and Textual 1.0 or newer.
 
 ```sh
 git clone https://github.com/Joostun/termcad.git && cd termcad
@@ -28,7 +28,7 @@ Works in Windows Terminal, macOS Terminal/iTerm2 and Linux terminals. Truecolor 
 
 ## Scale
 
-The part fills the view: termcad fits it when a file opens, on `r`, on a preset view (`1`–`7`, `/view`), when the style changes and when the terminal is resized. Turning never refits, so a turn never changes the scale and the part doesn't pump in and out while you move it; turned to an angle where it is wider, it may run past the edge until the next fit. The status line shows zoom relative to the fit: `1.0x` is fitted, `+` / `-` and the wheel multiply it, and a refit keeps your zoom. Flat SolidWorks previews are not refitted.
+The part fills the view: termcad fits it when a file opens, on `r`, on a preset view (`1`–`7`, `/view`), when the style changes and when the terminal is resized. While you turn, zoom or pan, big parts are drawn from a simplified copy (about 400k triangles) so every frame stays fast; 0.2 s after you stop, one full-detail frame replaces it, and then nothing more is drawn. Turning never refits, so a turn never changes the scale and the part doesn't pump in and out while you move it; turned to an angle where it is wider, it may run past the edge until the next fit. The status line shows zoom relative to the fit: `1.0x` is fitted, `+` / `-` and the wheel multiply it, and a refit keeps your zoom. Flat SolidWorks previews are not refitted.
 
 ## Colour
 
@@ -101,12 +101,24 @@ Icons: `+` extrude, `-` cut, `(` fillet, `/` chamfer, `o` hole, `#` pattern or m
 
 The selected component is drawn in the accent colour, in every style and colour mode, once you have used the tree. A feature has no geometry of its own in termcad, so selecting one only shows its details (type, dimensions, state) under the tree; nothing is highlighted. `Enter` fits the view to the component and makes its centre the pivot: turning, zooming and resizing keep it in the middle until you press `r`, pan with `w` `a` `s` `d`, or open another file. Only the rows on screen are drawn, so trees with tens of thousands of items scroll smoothly.
 
+## Safety
+
+Part files come from anywhere, so termcad treats them as hostile:
+
+- **Separate loader process.** 3MF and SolidWorks files, and STL files over 2 MB, are parsed in a separate Python process. It starts without the working folder on its import path, so a `json.py` planted next to a downloaded part is never run. It is stopped if it uses more than 25% of memory (at most 4 GB) or runs longer than 60 s (10 minutes for SolidWorks on Windows). `--print` and the viewer both load this way.
+- **The memory limit does not cover SolidWorks itself.** On Windows the loader drives SolidWorks through COM; SolidWorks is a separate program that termcad starts or reuses, and its memory is neither counted nor limited. Only the loader process is.
+- **Cancelling.** `Esc` cancels a load; `q`, `/quit` and `Ctrl+C` cancel it and exit at once. A SolidWorks load is first asked to stop, so it can restore SolidWorks' STL settings, close the documents it opened and quit a SolidWorks it started; it is killed if it hasn't stopped after 10 s, and the loader process ends itself 30 s after a stop request or when termcad has exited. Other loads are killed at once.
+- **Caps.** File size, declared and actual unpacked sizes, record counts, tree depth, component counts (3MF copies of empty objects included) and the work spent decoding SolidWorks display data are all capped, and circular references are refused.
+- **Bounded drawing.** Each frame rasterizes at most a fixed number of pixels, nearest triangles first; a part too dense to draw fully (thousands of stacked surfaces) shows `too dense to draw fully` instead of using gigabytes of memory.
+- **Terminal text.** File names and every bit of text from a file (names, notes, features, errors quoting them) are cleaned of control characters before they are shown or printed, so a file can't send terminal escape sequences; text that looks like markup is shown as written.
+- **Slicer parts.** In Bambu Studio / OrcaSlicer 3MF files, modifier, negative, support-blocker and support-enforcer parts are not drawn; the status line says how many were skipped.
+
 ## SolidWorks
 
-termcad never modifies or saves a SolidWorks file. Files are parsed in a separate process that is stopped if it uses more than 25% of memory (at most 4 GB) or runs longer than 60 s; Esc cancels a load.
+termcad never modifies or saves a SolidWorks file (see Safety for how files are loaded).
 
 - **Parts, on any computer:** termcad shows the display mesh that SolidWorks saves inside the file (the triangles SolidWorks draws on screen), so the part opens in 3D and turns. This is **experimental**: the format is undocumented and was worked out from real files; it is checked to be a closed mesh and the status line says where the geometry came from. Curves are as coarse as SolidWorks' on-screen view. Files saved without display data fall back to the flat preview thumbnail.
-- **Assemblies, on any computer:** termcad reads the component tree and places each component with its transform. A component uses, in order: an `.stl` / `.3mf` with the same name beside the assembly, the display mesh of its `.sldprt` beside the assembly, or a box from its bounding box (marked approximate). At most 150k triangles are drawn in total; each unique part is stored once, and if there are too many parts the smallest are drawn as boxes, which the status line says.
+- **Assemblies, on any computer:** termcad reads the component tree and places each component with its transform. A component uses, in order: an `.stl` / `.3mf` with the same name beside the assembly, the display mesh of its `.sldprt` beside the assembly, or a box from its bounding box (marked approximate). At most 150k triangles are drawn in total (exports keep every triangle); each unique part is stored once, and if there are too many parts the smallest are drawn as boxes, which the status line says.
 - **Windows with SolidWorks installed:** termcad asks SolidWorks (through COM) to open the file silently and read-only and export STL copies to a cache folder (`%LOCALAPPDATA%\termcad\cache`), and reads the real feature tree. Assemblies with more than 200 components ask first (`y` / `n`). A running SolidWorks is reused and documents you already had open are left open. **This route has not been tested on a machine with SolidWorks.**
 - **The tree** lists features from the file (`KeyWords`); their order is approximate (by internal id) and suppression is only known through SolidWorks. Parts with no readable list say "Feature list needs SolidWorks".
 
@@ -114,12 +126,15 @@ termcad never modifies or saves a SolidWorks file. Files are parsed in a separat
 
     termcad export part.sldasm [-o out.termcad] [--force] [--yes]
 
-writes a `.termcad` file (a zip of one STL per unique part plus a JSON file with transforms, tree and warnings) that opens on any computer with termcad. With SolidWorks it holds the real meshes; without, what the file itself holds. It never overwrites the source, and overwrites an existing output only with `--force`.
+writes a `.termcad` file (a zip of one STL per unique part plus a JSON file with transforms, tree and warnings) that opens on any computer with termcad. With SolidWorks it holds the real meshes; without, what the file itself holds. Meshes are exported at full detail; the 150k drawing budget applies only when viewing. If a `.termcad` file's own limit (10M triangles) forces simplification, export says so. It never overwrites the source, and overwrites an existing output only with `--force`.
 
 ## Development
 
 ```sh
 pip install -e '.[test]'
 pytest
-python bench.py            # frame-time benchmark: 4k, 100k, 1M triangles at 120x40
+python samples/make_samples.py   # small generated STL/3MF test files (samples/ is otherwise ignored)
+python bench.py            # frame-time benchmark: 4k, 100k, 1M triangles at 120x40, fast and full detail
 ```
+
+CI (`.github/workflows/ci.yml`) runs the tests on macOS, Linux and Windows with Python 3.11 and 3.12. Files in `samples/` other than the generator are third-party downloads and are never committed.
