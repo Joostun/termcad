@@ -1,6 +1,6 @@
 """Load a file in a separate process that is watched and killed if it misbehaves.
 
-    load_isolated(path, cancel=None, mem_limit=None, timeout=60.0) -> Model
+    load_isolated(path, cancel=None, mem_limit=None, timeout=60.0, stop_grace=10.0, child_grace=30.0) -> Model
 
 The child is a fresh interpreter (subprocess of sys.executable: the same on macOS, Linux and Windows,
 and unlike multiprocessing "spawn" it never re-imports the app's __main__) that runs
@@ -9,6 +9,25 @@ stdin/stdout/stderr on the null device, so it can't touch the terminal or receiv
 Every POLL seconds the parent sums the RSS of the child and all its descendants (psutil) and kills the
 whole tree when it passes `mem_limit` (default min(25% of system RAM, 4 GB)), when `timeout` seconds
 pass, or when `cancel` (a threading.Event, e.g. set by Esc) is set. Errors come back as LoadError with a message for the status line.
+
+Stopping politely (cancel and timeout; a memory breach always kills at once). A SolidWorks load (.sldprt,
+.sldasm) may be driving SolidWorks itself, which should close its documents and restore its settings, so
+instead of killing it the parent asks it to stop (termcad.stopping.request_stop on its load folder; the
+loader sees stopping.stop_requested()) and kills it only if it is still running `stop_grace` seconds later
+(default STOP_GRACE = 10 s). Any other file is killed at once.
+  - cancel: load_isolated raises LoadError("Load cancelled.") promptly (within one POLL), never after the
+    grace period. The wait-then-kill goes on in a daemon thread ("termcad-stop"), which also still kills at
+    once on a memory breach and removes the load folder once the child has exited. Being a daemon, it never
+    keeps the app's process alive: quitting does not wait for it.
+  - timeout: the caller does wait (up to stop_grace) for the child to stop, then gets the timeout error;
+    if `cancel` is set during that wait it returns at once as above.
+  - the child guards itself too: a watchdog thread in it hard-exits `child_grace` seconds (default
+    CHILD_STOP_GRACE = 30 s) after a stop request, and treats its parent's death (the app quit, or was
+    killed, while the stop was pending) as a stop request: it cleans up and exits within child_grace.
+    After any stop request the child removes its own load folder as it exits (the parent, which also
+    removes it, may already be gone).
+So an app that quits during a load only has to set `cancel` (before or as it exits) and let the thread that
+called load_isolated return: nothing here registers atexit hooks or starts non-daemon threads.
 
 Results: arrays (tris, colors, image) are written by the child to .npy files in a private temporary
 folder and read back by the parent, so a 10-million-float array costs one file write and one read;
@@ -40,6 +59,7 @@ from pathlib import Path
 import numpy as np
 import psutil
 
+from termcad import stopping
 from termcad.types import LoadError, Model
 
 GB = 1 << 30
@@ -50,6 +70,11 @@ POLL = 0.05
 INPROCESS_STL_BYTES = 2 * 1024 * 1024
 ARRAYS = ("tris", "colors", "image")
 DEFAULT_TARGET = "termcad.loaders:load"
+STOP_GRACE = 10.0           # parent: seconds a SolidWorks child gets to stop after a stop request, then killed
+CHILD_STOP_GRACE = 30.0     # child: hard-exits this long after a stop request (or its parent's death)
+POLITE_SUFFIXES = (".sldprt", ".sldasm")
+WATCH_POLL = 0.1            # the child's watchdog
+EXIT_STOPPED = 75           # exit code of a child its own watchdog ended
 
 last_stats: dict = {}
 
@@ -62,13 +87,13 @@ def _fmt(n: float) -> str:
     return f"{n / GB:.1f} GB" if n >= GB else f"{n / (1 << 20):.0f} MB"
 
 
-ISOLATION_KW = ("mem_limit", "timeout", "_target")
+ISOLATION_KW = ("mem_limit", "timeout", "_target", "stop_grace", "child_grace")
 SW_TIMEOUT = 600.0          # SolidWorks through COM on Windows: starting it and converting take a while
 
 
 def load(path, cancel: threading.Event | None = None, **opts) -> Model:
-    """opts: mem_limit / timeout / _target go to load_isolated; the rest (e.g. convert_big=True) to the
-    loader, termcad.loaders.load(path, **opts). A ConfirmNeeded from the child is raised again here."""
+    """opts: mem_limit / timeout / stop_grace / child_grace / _target go to load_isolated; the rest (e.g.
+    convert_big=True) to the loader, termcad.loaders.load(path, **opts). A ConfirmNeeded from the child is raised again here."""
     p = Path(path).expanduser()
     iso = {k: opts.pop(k) for k in ISOLATION_KW if k in opts}
     try:
@@ -95,8 +120,40 @@ def _resolve(target: str):
     return getattr(importlib.import_module(mod), fn)
 
 
+def _parent_gone(parent) -> bool:
+    if not parent:
+        return False
+    pid, created = parent
+    if sys.platform != "win32":
+        return os.getppid() != pid          # an orphan is adopted by init/launchd
+    try:
+        p = psutil.Process(pid)
+        return abs(p.create_time() - created) > 1.0 or p.status() == psutil.STATUS_ZOMBIE
+    except psutil.Error:
+        return True
+
+
+def _watchdog(outdir: str, parent, grace: float) -> None:
+    """Child side: hard-exit `grace` s after a stop request; the parent's death counts as one."""
+    stop_at, gone = None, False
+    while True:
+        if not gone and _parent_gone(parent):
+            gone = True
+            stopping.request_stop(outdir)   # let the loader clean up as for a cancel
+        if stop_at is None and (gone or os.path.exists(stopping.stop_file(outdir))):
+            stop_at = time.monotonic()
+        if stop_at is not None and time.monotonic() - stop_at >= grace:
+            shutil.rmtree(outdir, ignore_errors=True)   # after a stop nobody reads it; the parent may be gone
+            os._exit(EXIT_STOPPED)
+        time.sleep(WATCH_POLL)
+
+
 def _child_main(outdir: str, spec: dict) -> None:
     path = spec["path"]
+    parent = spec.get("parent")
+    stopping.install(outdir)
+    threading.Thread(target=_watchdog, args=(outdir, parent, float(spec.get("child_grace", CHILD_STOP_GRACE))),
+                     name="termcad-watchdog", daemon=True).start()
     try:
         model = _resolve(spec["target"])(path, **spec.get("opts", {}))
         meta = {}
@@ -121,6 +178,10 @@ def _child_main(outdir: str, spec: dict) -> None:
     with open(tmp, "wb") as f:
         pickle.dump((result, _own_peak_rss()), f, protocol=pickle.HIGHEST_PROTOCOL)
     os.replace(tmp, os.path.join(outdir, "result.pkl"))   # appears whole or not at all
+    if stopping.stop_requested() or _parent_gone(parent):
+        # After a stop request the parent never reads the result, and it may have quit before it could
+        # remove the folder (its "termcad-stop" thread is a daemon), so the child removes it too.
+        shutil.rmtree(outdir, ignore_errors=True)
 
 
 def _own_peak_rss() -> int:
@@ -171,6 +232,22 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         pass
 
 
+def _stop_later(proc: subprocess.Popen, ps, outdir: str, limit: int, grace: float) -> None:
+    """After a cancel: give the child `grace` s to stop (it has been asked), kill it at once on a memory
+    breach or when the time is up, then remove its load folder. Runs in a daemon thread."""
+    def run():
+        end = time.monotonic() + grace
+        try:
+            while proc.poll() is None:
+                if time.monotonic() >= end or (ps is not None and _tree_rss(ps) > limit):
+                    _kill_tree(proc)
+                    break
+                time.sleep(POLL)
+        finally:
+            shutil.rmtree(outdir, ignore_errors=True)
+    threading.Thread(target=run, name="termcad-stop", daemon=True).start()
+
+
 def _spawn(outdir: str) -> subprocess.Popen:
     kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
     if sys.platform == "win32":
@@ -202,20 +279,27 @@ def _child_sys_path() -> list[str]:
 
 
 def load_isolated(path, cancel: threading.Event | None = None, mem_limit: int | None = None,
-                  timeout: float = TIMEOUT, _target: str = DEFAULT_TARGET, opts: dict | None = None) -> Model:
+                  timeout: float = TIMEOUT, _target: str = DEFAULT_TARGET, opts: dict | None = None,
+                  stop_grace: float = STOP_GRACE, child_grace: float = CHILD_STOP_GRACE) -> Model:
     path = Path(path).expanduser()
     limit = int(mem_limit or default_mem_limit())
+    polite = path.suffix.lower() in POLITE_SUFFIXES and stop_grace > 0
+    too_slow = f"Stopped: loading took longer than {timeout:g} s."
     outdir = tempfile.mkdtemp(prefix="termcad-load-")
     start = time.monotonic()
     peak = 0
     proc = None
+    stop_at = None          # when the child was asked to stop after the timeout
+    detached = False        # a cancel handed the child (and its folder) to _stop_later
     stats = {"peak_child_rss": 0, "seconds": 0.0, "outcome": ""}
     result_file = os.path.join(outdir, "result.pkl")
     try:
         with open(os.path.join(outdir, "spec.json"), "w", encoding="utf-8") as f:
             json.dump({"target": _target, "path": str(path), "sys_path": _child_sys_path(),
-                       "opts": dict(opts or {})}, f)
+                       "opts": dict(opts or {}), "child_grace": float(child_grace),
+                       "parent": [os.getpid(), psutil.Process().create_time()]}, f)
         proc = _spawn(outdir)
+        stats["pid"] = proc.pid
         try:
             ps = psutil.Process(proc.pid)
         except psutil.Error:
@@ -231,18 +315,33 @@ def load_isolated(path, cancel: threading.Event | None = None, mem_limit: int | 
                 stats["outcome"] = "memory"
                 raise LoadError(f"Stopped: loading used more than {_fmt(limit)} of memory "
                                 f"(limit {_fmt(limit)}).")
+            now = time.monotonic()
             if cancel is not None and cancel.is_set():
-                _kill_tree(proc)
                 stats["outcome"] = "cancelled"
+                if polite:
+                    stopping.request_stop(outdir)
+                    left = stop_grace if stop_at is None else max(0.0, stop_at + stop_grace - now)
+                    _stop_later(proc, ps, outdir, limit, left)
+                    detached = True
+                else:
+                    _kill_tree(proc)
                 raise LoadError("Load cancelled.")
-            if time.monotonic() - start > timeout:
-                _kill_tree(proc)
+            if stop_at is None and now - start > timeout:
                 stats["outcome"] = "timeout"
-                raise LoadError(f"Stopped: loading took longer than {timeout:g} s.")
+                if not polite:
+                    _kill_tree(proc)
+                    raise LoadError(too_slow)
+                stopping.request_stop(outdir)
+                stop_at = now
+            elif stop_at is not None and now - stop_at > stop_grace:
+                _kill_tree(proc)
+                raise LoadError(too_slow)
             if cancel is not None:
                 cancel.wait(POLL)
             else:
                 time.sleep(POLL)
+        if stop_at is not None:             # ran out of time and then stopped when asked
+            raise LoadError(too_slow)
         if code != 0 or not os.path.exists(result_file):
             stats["outcome"] = "crashed"
             raise LoadError(f"The loader crashed (exit code {code}).")
@@ -262,10 +361,11 @@ def load_isolated(path, cancel: threading.Event | None = None, mem_limit: int | 
         stats["outcome"] = "ok"
         return model
     finally:
-        if proc is not None and proc.poll() is None:
+        if not detached and proc is not None and proc.poll() is None:
             _kill_tree(proc)
         stats["peak_child_rss"] = peak
         stats["seconds"] = time.monotonic() - start
         last_stats.clear()
         last_stats.update(stats)
-        shutil.rmtree(outdir, ignore_errors=True)
+        if not detached:
+            shutil.rmtree(outdir, ignore_errors=True)
