@@ -1,0 +1,7 @@
+# Lowest versions pyproject.toml allows; the CI "minimum-versions" job installs these as constraints.
+# Keep in step with [project] dependencies (tests/test_audit_F.py checks).
+textual==1.0.0
+numpy==1.26.*
+pillow==10.0.*
+olefile==0.46
+psutil==5.9.*

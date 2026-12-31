@@ -96,12 +96,38 @@ def test_dependency_floors_are_the_tested_ones():
     assert "numpy>=1.26" in deps           # lowest numpy with Python 3.12 wheels, tested together with the rest
 
 
-def test_textual_floor_has_the_apis_termcad_uses():
-    import inspect
-    from textual.app import App
-    from textual.widgets import Input
-    assert "select_on_focus" in inspect.signature(Input.__init__).parameters
-    assert "ansi_color" in inspect.signature(App.__init__).parameters
+MIN_VERSIONS = ROOT / ".github" / "min-versions.txt"
+
+
+def test_min_versions_file_pins_every_pyproject_floor():
+    """The CI floor job installs these pins; they must be exactly the floors pyproject promises."""
+    import re
+    deps = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["dependencies"]
+    floors = {}
+    for d in deps:
+        if ";" in d:                       # platform-only (pywin32): not installable on the floor job's OS
+            continue
+        name, ver = re.fullmatch(r"([A-Za-z0-9_.-]+)>=([0-9.]+)", d).groups()
+        floors[name.lower()] = ver
+    pins = {}
+    for line in MIN_VERSIONS.read_text().splitlines():
+        line = line.split("#")[0].strip()
+        if line:
+            name, ver = line.split("==")
+            pins[name.strip().lower()] = ver.strip()
+    assert set(pins) == set(floors)
+    for name, floor in floors.items():
+        pin = pins[name].removesuffix(".*").split(".")
+        want = floor.split(".")
+        assert pin[:len(want)] == want and all(p == "0" for p in pin[len(want):]), (name, pins[name], floor)
+
+
+def test_ci_floor_job_tests_the_minimum_versions():
+    job = workflow()["jobs"]["minimum-versions"]
+    runs = [s.get("run", "") for s in job["steps"]]
+    install = next(i for i, r in enumerate(runs) if ".[test]" in r)
+    assert "-c .github/min-versions.txt" in runs[install]
+    assert any("pytest" in r for r in runs[install + 1:])
 
 
 # ---------------------------------------------------------------- 12: CI workflow
