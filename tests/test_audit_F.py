@@ -1,0 +1,117 @@
+"""Lane F (project): sample generator, samples/ git rules, dependency floors, CI workflow."""
+import importlib.util
+import shutil
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from termcad.loaders import load
+
+ROOT = Path(__file__).resolve().parent.parent
+GENERATOR = ROOT / "samples" / "make_samples.py"
+WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
+
+
+def generator():
+    spec = importlib.util.spec_from_file_location("make_samples", GENERATOR)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ---------------------------------------------------------------- 12: generated samples
+
+def test_generator_writes_loadable_stl_and_3mf(tmp_path):
+    written = generator().make(tmp_path)
+    assert sorted(p.name for p in written) == ["cube.stl", "torus_ascii.stl", "two_parts.3mf"]
+    cube, torus, parts = (load(tmp_path / n) for n in ("cube.stl", "torus_ascii.stl", "two_parts.3mf"))
+    assert cube.tris.shape == (12, 3, 3)
+    assert np.allclose(cube.tris.min((0, 1)), 0) and np.allclose(cube.tris.max((0, 1)), 20)
+    assert torus.tris.shape == (576, 3, 3)
+    assert parts.tris.shape == (18, 3, 3)
+    assert parts.colors is not None and len({tuple(c) for c in parts.colors}) == 2
+    assert np.isclose(parts.tris[:, :, 0].max(), 48)              # pyramid moved +40 in x, half-base 8
+    for m in (cube, torus, parts):
+        assert np.isfinite(m.tris).all()
+
+
+@pytest.mark.parametrize("name", ["cube.stl", "torus_ascii.stl"])
+def test_generated_solids_are_closed_and_face_outward(tmp_path, name):
+    from termcad.loaders import swtess
+    generator().make(tmp_path)
+    tris = load(tmp_path / name).tris
+    assert swtess.open_edges(tris) == 0
+    a, b, c = tris[:, 0], tris[:, 1], tris[:, 2]
+    n = np.cross(b - a, c - a)
+    centre = tris.reshape(-1, 3).mean(0)
+    out = (n * (tris.mean(1) - centre)).sum(1)
+    if name == "torus_ascii.stl":                                 # outward = away from the tube's axis circle
+        mid = tris.mean(1)
+        ring = mid.copy()
+        ring[:, 2] = 0
+        ring[:, :2] *= (20 / np.linalg.norm(mid[:, :2], axis=1))[:, None]
+        out = (n * (mid - ring)).sum(1)
+    assert (out > 0).all()
+
+
+def test_generator_output_is_repeatable(tmp_path):
+    g = generator()
+    g.make(tmp_path / "a")
+    g.make(tmp_path / "b")
+    for p in (tmp_path / "a").iterdir():
+        assert p.read_bytes() == (tmp_path / "b" / p.name).read_bytes(), p.name
+
+
+def test_generator_runs_as_a_script(tmp_path):
+    r = subprocess.run([sys.executable, str(GENERATOR), "--out", str(tmp_path)],
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert {p.name for p in tmp_path.iterdir()} == {"cube.stl", "torus_ascii.stl", "two_parts.3mf"}
+
+
+# ---------------------------------------------------------------- 12: samples/ stays third-party-free
+
+@pytest.mark.skipif(shutil.which("git") is None or not (ROOT / ".git").exists(), reason="not a git checkout")
+@pytest.mark.parametrize("path, ignored", [
+    ("samples/3DBenchy.stl", True),
+    ("samples/OrcaBadge.3mf", True),
+    ("samples/codestack/sub/part.SLDPRT", True),
+    ("samples/cube.stl", True),                                  # generated output is not committed either
+    ("samples/make_samples.py", False),
+])
+def test_samples_gitignore(path, ignored):
+    r = subprocess.run(["git", "-C", str(ROOT), "check-ignore", "-q", "--no-index", path], timeout=30)
+    assert (r.returncode == 0) == ignored
+
+
+# ---------------------------------------------------------------- 11b: dependency floors
+
+def test_dependency_floors_are_the_tested_ones():
+    deps = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["dependencies"]
+    assert "textual>=1.0" in deps          # 0.89.1 and older fail: no Input(select_on_focus=)
+    assert "numpy>=1.26" in deps           # lowest numpy with Python 3.12 wheels, tested together with the rest
+
+
+def test_textual_floor_has_the_apis_termcad_uses():
+    import inspect
+    from textual.app import App
+    from textual.widgets import Input
+    assert "select_on_focus" in inspect.signature(Input.__init__).parameters
+    assert "ansi_color" in inspect.signature(App.__init__).parameters
+
+
+# ---------------------------------------------------------------- 12: CI workflow
+
+def test_ci_workflow_matrix():
+    yaml = pytest.importorskip("yaml")
+    wf = yaml.safe_load(WORKFLOW.read_text())
+    job = wf["jobs"]["test"]
+    m = job["strategy"]["matrix"]
+    assert set(m["os"]) == {"ubuntu-latest", "macos-latest", "windows-latest"}
+    assert set(m["python-version"]) == {"3.11", "3.12"}
+    runs = " ".join(s.get("run", "") for s in job["steps"])
+    assert ".[test]" in runs and "samples/make_samples.py" in runs and "pytest" in runs
