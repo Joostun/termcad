@@ -1,6 +1,10 @@
 """Lane C (3MF) audit items: 3b component expansion cap, 6 slicer part subtypes."""
 import json
-import time
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -8,6 +12,34 @@ import pytest
 from termcad.loaders import threemf
 from termcad.types import LoadError
 from tests.test_mesh import TRI, mesh, model, write_3mf
+
+
+CHILD = """
+import json, sys, time
+from termcad.loaders import threemf
+t = time.perf_counter()
+try:
+    m = threemf.load(sys.argv[1])
+    r = {"tris": len(m.tris), "warnings": m.warnings,
+         "colors": None if m.colors is None else [m.colors[0].tolist(), sorted({tuple(c) for c in m.colors[1:].tolist()})]}
+except Exception as e:
+    r = {"error": f"{type(e).__name__}: {e}"}
+r["seconds"] = time.perf_counter() - t
+print(json.dumps(r))
+"""
+
+
+def _load_in_child(path, timeout=10):
+    """threemf.load in a child process, so a regression that makes the load run away fails in `timeout`
+    seconds instead of hanging the suite. Returns the child's summary (with the load's own time)."""
+    root = str(Path(__file__).resolve().parent.parent)
+    try:
+        r = subprocess.run([sys.executable, "-c", CHILD, str(path)], capture_output=True, text=True, timeout=timeout,
+                           env=dict(os.environ, PYTHONPATH=root), cwd=root)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"loading {Path(path).name} ran for over {timeout} s")
+    assert r.returncode == 0, r.stderr[-2000:]
+    return json.loads(r.stdout.strip().splitlines()[-1])
 
 
 # ---------------------------------------------------------------- 3b: component copies cap
@@ -27,10 +59,10 @@ def _wide_empty_tree(levels, width, empty_mesh=True):
 def test_wide_tree_of_empty_objects_is_refused_fast(tmp_path, empty_mesh):
     p = write_3mf(tmp_path / "wide.3mf", {"3D/3dmodel.model": model(_wide_empty_tree(30, 2, empty_mesh))})
     assert p.stat().st_size < 4096                        # tiny file, 2**30 (> 1e9) expansions
-    t = time.perf_counter()
-    with pytest.raises(LoadError, match=r"too many component copies \(2,147,483,\d+; termcad opens up to 100,000\)"):
-        threemf.load(p)
-    assert time.perf_counter() - t < 0.5
+    r = _load_in_child(p)
+    assert re.fullmatch(r"LoadError: wide\.3mf: too many component copies \(2,147,483,\d+; termcad opens up to "
+                        r"100,000\)\.", r.get("error", "")), r
+    assert r["seconds"] < 0.5
 
 
 def test_copies_cap_boundary_and_existing_caps(tmp_path):
@@ -108,3 +140,4 @@ def test_caps_count_only_parts_that_are_drawn(tmp_path, monkeypatch):
     monkeypatch.setattr(threemf, "MAX_TRIS", 0)
     with pytest.raises(LoadError, match="too many triangles"):
         _bambu(tmp_path, ["normal_part", "modifier_part"])
+
