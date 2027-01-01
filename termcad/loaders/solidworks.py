@@ -59,6 +59,7 @@ PREVIEW_FORMATS = ("PNG", "BMP", "DIB")
 MAX_COORD_M = 1e6                          # |coordinate| in metres above this is treated as damage
 BIG_ASSEMBLY = 200                         # components; more than this asks before converting
 MAX_FEATURES = 20_000                      # features walked through COM
+MAX_FEATURE_ROWS = 20_000                  # rows made from the file's own feature list (KeyWords)
 MAX_SUB_DEPTH = 8
 CACHE_VERSION = 2                          # 2: assemblies cached at full detail
 
@@ -174,6 +175,7 @@ def _direct_bundle(path: Path, reason: str = "", full: bool = False) -> pf.Bundl
             if tree is None:
                 tree = [Node(NEEDS_SW_FEATURES, kind="folder")]
             tris, mesh_warnings = _display_from(f)
+            mesh_warnings[:0] = tree_warnings(tree)
             if tris is not None:
                 return pf.Bundle(path.name, "direct", note=DISPLAY_NOTE, tree=tree,
                                  warnings=f.warnings + mesh_warnings, meshes=[(path.stem, tris)],
@@ -392,14 +394,29 @@ def dim_text(text: str) -> str:
     return _MOD_RE.sub(sub, (text or "").strip()).strip()
 
 
+class _Rows(list):
+    """A tree list that may have been cut: cut_from is the number of rows the file listed (0 if not cut)."""
+    cut_from = 0
+
+
+def _cut_text(rows) -> str:
+    return f"Feature list cut to {MAX_FEATURE_ROWS:,} of {rows.cut_from:,} rows"
+
+
+def tree_warnings(tree) -> list[str]:
+    """The warning for a feature list parse_keywords had to cut, if it did."""
+    return [_cut_text(tree)] if getattr(tree, "cut_from", 0) else []
+
+
 def parse_keywords(root) -> list[Node]:
     """KeyWords -> flat feature list (sketches nested under the feature that consumes them, when the
     file says so with DissectableChildren). KeyWords holds names, types, dimensions; it has no
     suppression state and no explicit order: entries are sorted by internal id, which roughly follows
-    creation order."""
+    creation order. At most MAX_FEATURE_ROWS rows (the first by id) are made; then a last row, and
+    tree_warnings(), say how many the file listed."""
     if root.tag != "Keywords":
         raise ValueError("not a KeyWords list")
-    items = []
+    found = []
     for e in root.children:
         if e.tag in _NOT_FEATURES:
             continue
@@ -411,6 +428,10 @@ def parse_keywords(root) -> list[Node]:
         typ = e.get("Type") or e.tag
         if not name or typ.lower() in SYSTEM_TYPES:
             continue
+        found.append((fid, name, typ, e))
+    found.sort(key=lambda t: t[0])
+    items = []
+    for fid, name, typ, e in found[:MAX_FEATURE_ROWS]:
         kind = "sketch" if e.tag == "Sketch" and typ != "Origin" else "feature"
         node = Node(name, kind=kind, type="" if typ == "Sketch" else typ,
                     details={"icon": icon_category(typ, name, kind), "id": str(fid),
@@ -420,7 +441,6 @@ def parse_keywords(root) -> list[Node]:
             node.details["dimensions"] = ", ".join(dims[:40])
         kids = [k for k in e.get("DissectableChildren").split(",") if k.strip().lstrip("-").isdigit()]
         items.append((fid, node, [int(k) for k in kids]))
-    items.sort(key=lambda t: t[0])
     by_id = {fid: node for fid, node, _ in items}
     parents = {fid for fid, _, kids in items if kids}
     moved = set()
@@ -429,7 +449,11 @@ def parse_keywords(root) -> list[Node]:
             if k != fid and k in by_id and k not in moved and k not in parents:
                 node.children.append(by_id[k])
                 moved.add(k)
-    return [node for fid, node, _ in items if fid not in moved]
+    out = _Rows(node for fid, node, _ in items if fid not in moved)
+    if len(found) > MAX_FEATURE_ROWS:
+        out.cut_from = len(found)
+        out.append(Node(_cut_text(out), kind="folder"))
+    return out
 
 
 # ---------------------------------------------------------------- route 2: thumbnail
@@ -834,6 +858,7 @@ def _com_part(app, com: _Com, doc, path: Path) -> pf.Bundle:
                         "showing the file's own list")
     if tree is None:
         tree = _file_features(path)
+        warnings += tree_warnings(tree)
     with _stl_prefs(app):
         tris = _export_doc(com, doc, path.stem)
     return pf.Bundle(path.name, "solidworks", note="3D exported through SolidWorks.", tree=tree,
