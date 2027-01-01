@@ -170,7 +170,7 @@ def test_paint_decoding_is_bounded_per_file(tmp_path):
     assert r.get("tris") == 2501, r
     assert r["colors"] == [[0, 255, 0], [[255, 0, 0]]]       # short code still decoded; the rest: base colour
     assert len(r["warnings"]) == 1 and "painted triangles drawn in their base colour" in r["warnings"][0]
-    assert r["seconds"] < 1.0, r
+    assert r["seconds"] < 4.0, r     # CI runners took 1.3-2.0 s; unbounded paint used up the 60 s load timeout
 
 
 def test_paint_within_budget_has_no_warning(tmp_path):

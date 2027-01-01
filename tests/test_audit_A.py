@@ -525,5 +525,7 @@ def test_ctrl_c_during_export_is_a_short_message(tmp_path, tmpd, capsys, monkeyp
     interrupt_when_started(src, box)
     assert cli.main(["export", str(src)]) == 130
     assert capsys.readouterr().err == "termcad: interrupted\n"
-    assert not alive(box["pid"]) and no_folders(tmpd)
+    # Windows stops SolidWorks loads politely: the child has up to STOP_GRACE before it is killed
+    assert wait_for(lambda: not alive(box["pid"]), sandbox.STOP_GRACE + 10 if sandbox.POLITE_STOP else 5)
+    assert wait_for(lambda: no_folders(tmpd), 10)
     assert not (tmp_path / "p.termcad").exists() and not list(tmp_path.glob(".p.termcad.*"))

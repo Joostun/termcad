@@ -356,7 +356,7 @@ def no_ghostscript(monkeypatch):
         ran.append(a)
         raise OSError("Ghostscript must not run")
     monkeypatch.setattr(EpsImagePlugin, "Ghostscript", ghostscript)
-    monkeypatch.setattr(EpsImagePlugin, "gs_binary", "gs")
+    monkeypatch.setattr(EpsImagePlugin, "gs_binary", "gs", raising=False)   # absent before Pillow 10.1
     return ran
 
 

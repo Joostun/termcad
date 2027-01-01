@@ -3,7 +3,6 @@
 Times draw(detail="fast") (every frame while the view moves; must stay under BUDGET_MS in its slowest
 single run at COLS x ROWS) and, for meshes above render.MAX_TRIS, draw(detail="full") (the one frame
 drawn when input stops; reported only)."""
-import resource
 import sys
 import time
 
@@ -43,7 +42,11 @@ def bumpy_sphere(nu, nv, radius=30.0):
 
 
 def _peak_mb():
-    """This process's peak resident memory so far, in MB (ru_maxrss: bytes on macOS, KiB on Linux)."""
+    """This process's peak resident memory so far, in MB (ru_maxrss: bytes on macOS, KiB on Linux; peak working set on Windows)."""
+    if sys.platform == "win32":
+        import psutil
+        return psutil.Process().memory_info().peak_wset / 2**20
+    import resource
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return peak / 2**20 if sys.platform == "darwin" else peak / 2**10
 

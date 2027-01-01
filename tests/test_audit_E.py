@@ -149,6 +149,7 @@ def test_completion_never_suggests_a_name_with_control_characters(tmp_path, monk
     add_file(monkeypatch, tmp_path, f"z{FEVIL}.stl")
     assert app_mod.complete_path(f"{tmp_path}/z", "/open ") is None
     (tmp_path / "y[b].stl").write_bytes(b"")
+    __import__("os").utime(tmp_path, ns=(1, 10**18))   # the folder changed (Windows may lag in saying so)
     assert app_mod.complete_path(f"{tmp_path}/y", "/open ") == f"/open {tmp_path}/y[b].stl"
 
 
