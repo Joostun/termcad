@@ -44,7 +44,9 @@ MATERIAL = "http://schemas.microsoft.com/3dmanufacturing/material/2015/02"
 SLIC3R = "http://schemas.slic3r.org/3mf/2017/06"
 MAX_CONFIG = 32 << 20     # bytes of a Metadata/*.config we are willing to read
 MAX_PAINT = 1 << 16       # hex digits in one paint code; longer ones are ignored (unpainted)
-MAX_PAINT_WORK = 500_000  # hex digits of distinct paint codes decoded per file; past it: base colour
+MAX_PAINT_WORK = 500_000  # hex digits of distinct paint codes decoded per file (drawn parts only); past it:
+                          # base colour
+MAX_PAINT_STORE = 16 << 20  # characters of distinct paint codes kept from parsing until the drawn parts are known
 MAX_EXTRUDER = 256
 UNITS = {"micron": 0.001, "millimeter": 1.0, "centimeter": 10.0,
          "inch": 25.4, "foot": 304.8, "meter": 1000.0}
@@ -141,6 +143,8 @@ def _load(path: Path, zf: zipfile.ZipFile) -> Model:
                 raise LoadError(f"{name}: object {oid} in {pt.name} has triangle indices out of range.")
             tris = v[t] @ m[:3, :3] + m[3, :3]
             out.append(tris)
+            if obj["praw"] is not None:                    # paint is decoded only for what is drawn
+                obj["paint"], obj["praw"] = paint.decode(*obj["praw"], len(t)), None
             ext = part_ext.get((top, comp)) if comp is not None else None
             bodies.append((obj, ext if ext is not None else obj_ext.get(top)))
         for cpath, cid, cm in obj["comps"]:
@@ -316,25 +320,54 @@ def _filaments(zf: zipfile.ZipFile, files: dict[str, str]) -> list[tuple[int, in
 
 
 class _PaintBudget:
-    """Decodes paint codes for one file, each distinct code once, up to MAX_PAINT_WORK hex digits in all,
-    so a file of many long distinct codes can't use up the load timeout. Past the budget a triangle's
-    paint is ignored (it keeps its base colour) and counted in `over`."""
+    """Paint codes of one file. Parsing only interns each distinct code (up to MAX_PAINT_STORE characters in
+    all); codes are decoded when their object is drawn, each distinct code once, up to MAX_PAINT_WORK hex
+    digits in all, so a file of many long distinct codes can't use up the load timeout, and paint on
+    modifiers, support volumes or objects outside the build costs no decoding. Past either limit a drawn
+    triangle's paint is ignored (it keeps its base colour) and counted in `over`, once per object."""
+
+    TOO_MUCH = -1                              # code id of a code that didn't fit in MAX_PAINT_STORE
 
     def __init__(self):
-        self.left, self.over, self.seen = MAX_PAINT_WORK, 0, {}
+        self.left, self.store_left, self.over = MAX_PAINT_WORK, MAX_PAINT_STORE, 0
+        self.ids: dict[str, int] = {}
+        self.codes: list[str] = []
+        self.states: dict[int, int] = {}       # code id -> main state, or -1 if over the decoding budget
 
-    def state(self, code: str) -> int:
-        st = self.seen.get(code)
-        if st is not None:
-            return st
+    def intern(self, code: str) -> int | None:
+        """Code id for a triangle's paint code; None for a code too long to be valid (unpainted)."""
         if len(code) > MAX_PAINT:
-            return 0                       # ignored without decoding, as _paint_state does
-        if len(code) > self.left:
-            self.over += 1
-            return 0
-        self.left -= len(code)
-        st = self.seen[code] = _paint_state(code)
+            return None
+        i = self.ids.get(code)
+        if i is None:
+            if len(code) > self.store_left:
+                return self.TOO_MUCH
+            self.store_left -= len(code)
+            i = self.ids[code] = len(self.codes)
+            self.codes.append(code)
+        return i
+
+    def _state(self, i: int) -> int:
+        st = self.states.get(i)
+        if st is None:
+            code = self.codes[i]
+            if len(code) > self.left:
+                st = -1
+            else:
+                self.left -= len(code)
+                st = _paint_state(code)
+            self.states[i] = st
         return st
+
+    def decode(self, idx: np.ndarray, ids: np.ndarray, n: int) -> np.ndarray | None:
+        """(n,) int16 paint states for an object from its painted triangles' indices and code ids."""
+        uniq, inv = np.unique(ids, return_inverse=True)
+        sts = np.array([self._state(int(u)) if u >= 0 else -1 for u in uniq], np.int16)[inv]
+        over = sts < 0
+        self.over += int(over.sum())
+        paint = np.zeros(n, np.int16)
+        paint[idx[~over]] = sts[~over]
+        return paint if paint.any() else None
 
 
 @lru_cache(maxsize=4096)
@@ -449,7 +482,7 @@ def _parse(zf: zipfile.ZipFile, member: str, name: str, budget: _PaintBudget | N
     verts: list[str] = []
     tris: list[str] = []
     tprops: list[tuple] = []  # (triangle index, pid, p1) only for triangles that name a property
-    tpaint: list[tuple] = []  # (triangle index, paint state) only for painted triangles
+    tpaint: list[tuple] = []  # (triangle index, paint code id) only for painted triangles
     budget = budget or _PaintBudget()
 
     def start(tag: str, a: dict) -> None:
@@ -466,17 +499,18 @@ def _parse(zf: zipfile.ZipFile, member: str, name: str, budget: _PaintBudget | N
             if "p1" in a or "pid" in a:
                 tprops.append((len(tris) // 3, a.get("pid"), a.get("p1")))
             paint = a.get("paint_color") or a.get(SLIC3R + " mmu_segmentation")
-            if paint:                     # decoded now, so long codes aren't all kept in memory
-                st = budget.state(paint)
-                if st:
-                    tpaint.append((len(tris) // 3, st))
+            if paint:                     # interned now; decoded only if the object is drawn
+                cid = budget.intern(paint)
+                if cid is not None:
+                    tpaint.append((len(tris) // 3, cid))
             tris.extend((a["v1"], a["v2"], a["v3"]))
         elif local == "basematerials":
             state["group"] = pt.props.setdefault(a["id"], [])
         elif local == "base" and state["group"] is not None:
             state["group"].append(_rgb(a.get("displaycolor", "#C8C8C8")))
         elif local == "object":
-            state["obj"] = {"v": None, "t": None, "c": None, "cmask": None, "paint": None, "comps": [],
+            state["obj"] = {"v": None, "t": None, "c": None, "cmask": None, "paint": None, "praw": None,
+                            "comps": [],
                             "pid": a.get("pid"), "pindex": a.get("pindex")}
             pt.objects[a["id"]] = state["obj"]
         elif local == "component" and state["obj"] is not None:
@@ -504,10 +538,9 @@ def _parse(zf: zipfile.ZipFile, member: str, name: str, budget: _PaintBudget | N
             obj["t"] = np.array(tris, dtype=np.int64).reshape(-1, 3)
             obj["c"], obj["cmask"] = _tri_colors(pt, obj, len(obj["t"]), tprops)
             if tpaint:
-                paint = np.zeros(len(obj["t"]), np.int16)
-                for i, st in tpaint:
-                    paint[i] = st
-                obj["paint"] = paint if paint.any() else None
+                idx, ids = np.array(tpaint, np.int64).reshape(-1, 2).T
+                ok = idx < len(obj["t"])
+                obj["praw"] = (idx[ok], ids[ok])
             verts.clear()
             tris.clear()
             tprops.clear()

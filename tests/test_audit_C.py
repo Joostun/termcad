@@ -176,3 +176,45 @@ def test_paint_decoding_is_bounded_per_file(tmp_path):
 def test_paint_within_budget_has_no_warning(tmp_path):
     m = threemf.load(_paint_file(tmp_path / "p.3mf", 2))
     assert m.warnings == [] and m.colors[0].tolist() == [0, 255, 0]
+
+
+def _painted_mesh(n, digits, first=0):
+    """n triangles; triangle i's paint code is `digits` hex digits, distinct, and decodes to extruder 2
+    (the last digit, read first, is a whole-triangle "8"; the rest is never read)."""
+    vs = '<vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/>'
+    ts = "".join(f'<triangle v1="0" v2="1" v3="2" paint_color="{first + i:0{digits - 1}X}8"/>' for i in range(n))
+    return f"<mesh><vertices>{vs}</vertices><triangles>{ts}</triangles></mesh>"
+
+
+def test_paint_budget_is_spent_only_on_drawn_parts(tmp_path, monkeypatch):
+    # A painted modifier listed first, and an object not in the build, together hold 3x the budget; the
+    # drawn part holds a third of it. Only the drawn part is charged: it keeps all its paint, no warning.
+    monkeypatch.setattr(threemf, "MAX_PAINT_WORK", 30_000)
+    sub = model('<resources>'
+                f'<object id="1" type="model">{_painted_mesh(60, 1000)}</object>'            # modifier
+                f'<object id="2" type="model">{_painted_mesh(10, 1000, first=100)}</object>'  # drawn
+                f'<object id="3" type="model">{_painted_mesh(30, 1000, first=200)}</object>'  # not in the build
+                '</resources>')
+    main = model('<resources><object id="50" type="model"><components>'
+                 '<component p:path="/3D/Objects/o.model" objectid="1"/>'
+                 '<component p:path="/3D/Objects/o.model" objectid="2"/></components></object></resources>'
+                 '<build><item objectid="50"/></build>')
+    cfg = ('<?xml version="1.0"?><config><object id="50"><metadata key="extruder" value="1"/>'
+           '<part id="1" subtype="modifier_part"/><part id="2" subtype="normal_part"/></object></config>')
+    fil = json.dumps({"filament_colour": ["#FF0000", "#00FF00"]})
+    p = write_3mf(tmp_path / "pmod.3mf", {"3D/3dmodel.model": main, "3D/Objects/o.model": sub,
+                                          "Metadata/model_settings.config": cfg,
+                                          "Metadata/project_settings.config": fil})
+    m = threemf.load(p)
+    assert len(m.tris) == 10 and (m.colors == (0, 255, 0)).all()
+    assert m.warnings == ["1 slicer part not drawn (1 modifier)"]
+    monkeypatch.setattr(threemf, "MAX_PAINT_WORK", 5_000)            # drawn part over budget: only it counts
+    m = threemf.load(p)
+    assert m.colors[:5].tolist() == [[0, 255, 0]] * 5 and (m.colors[5:] == (255, 0, 0)).all()
+    assert m.warnings == ["5 painted triangles drawn in their base colour (paint too detailed to decode)",
+                          "1 slicer part not drawn (1 modifier)"]
+    monkeypatch.setattr(threemf, "MAX_PAINT_WORK", 500_000)
+    monkeypatch.setattr(threemf, "MAX_PAINT_STORE", 60_500)   # modifier codes fill the store: drawn ones not kept
+    m = threemf.load(p)
+    assert (m.colors == (255, 0, 0)).all()
+    assert m.warnings[0].startswith("10 painted triangles drawn in their base colour")
