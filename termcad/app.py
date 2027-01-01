@@ -4,7 +4,8 @@ The part never moves on its own: input handlers only change the camera and ask f
 render; at most one render is pending at a time, so a burst of keys draws one frame.
 
 Detail: while the part is being turned, zoomed or panned (keys, drag, wheel) frames use the renderer's
-simplified mesh (draw(detail="fast")); SETTLE seconds after the last such input one full-detail frame
+simplified mesh (draw(detail="fast")); SETTLE (a single input) or SETTLE_REPEAT (after a stream of inputs,
+e.g. auto-repeat) seconds after the last such input one full-detail frame
 is drawn, then nothing. Every other frame (load, preset view, style, colour, resize, tree) is full
 detail and needs no extra frame. A renderer whose draw() has no `detail` argument draws full frames only.
 
@@ -25,6 +26,7 @@ from __future__ import annotations
 import inspect
 import os
 import re
+import time
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -105,11 +107,16 @@ COL_W = 30  # width of the left column in the two-column panel
 # half as far as a row: the same hand movement turns the same amount either way.
 DRAG_YAW = 1.5
 DRAG_PITCH = 3.0
+RELEASE_TRIS = 200_000   # a new part this big: the old Scene is dropped before the new one is built
 LOAD_JOIN = 0.1   # seconds run() waits, on the way out, for a cancelled load to finish
-# Seconds after the last move input before the one full-detail frame. Longer than the OS key-repeat
-# delay (macOS ~375 ms, Windows 500 ms by default), so holding an arrow draws no full frame before the
-# first repeat.
-SETTLE = 0.6
+# Seconds after the last move input before the one full-detail frame. After a fresh input (none in the
+# REPEAT_GAP before it) the wait is SETTLE, longer than the OS key-repeat delay (macOS ~375 ms, Windows
+# 500 ms, X11 660 ms by default, about 1 s at the slow end), so holding an arrow draws no full frame
+# before the first repeat. Once inputs come as a stream (auto-repeat, drag, wheel) it is SETTLE_REPEAT
+# after the last one.
+SETTLE = 1.1
+SETTLE_REPEAT = 0.3
+REPEAT_GAP = 0.15
 ARROW_STEP = 5    # degrees per arrow tap
 BIG_STEP = 45     # shift+arrow
 FINE_STEP = 1     # ctrl+arrow (macOS Terminal/iTerm2 option+←/→ arrive as ctrl+←/→ too) or alt+arrow
@@ -538,8 +545,18 @@ class Termcad(App):
         self._full_next = True     # a render asked for full detail since the last frame
         self._drawn_fast = False   # the last frame used the simplified mesh: one full frame is owed
         self._settle_timer = None
+        self._settle_delay = SETTLE
+        self._last_move = float("-inf")   # time.monotonic() of the last move input
         self._detail_fn = self._detail_ok = None
         self._drawn_size = None    # (cols, rows) of the last frame drawn
+        # Loading: one daemon thread runs one load (and its Scene build) at a time. A newer open replaces
+        # the queued one, so a burst of [ / ] builds only the file asked for last.
+        self._load_cv = threading.Condition()
+        self._load_next = None     # (path, gen, cancel, convert_big) waiting for the thread
+        self._load_running = False
+        self._load_thread = None
+        self.loading_path = None   # the file asked for while its load is pending: [ / ] step from it
+        self._released_gen = None  # the load for which the old Scene was dropped (see RELEASE_TRIS)
 
     def exit(self, *args, **kwargs) -> None:
         """q, /quit and Ctrl+C: stop a running load first, so its loader child is stopped too."""
@@ -557,7 +574,7 @@ class Termcad(App):
         finally:
             self.cancel_load(quiet=True)
             t = getattr(self, "_load_thread", None)
-            if t is not None:
+            if t is not None and self.load_busy():
                 t.join(LOAD_JOIN)   # a moment for a cancelled load to stop its child; never longer
 
     def compose(self) -> ComposeResult:
@@ -585,6 +602,9 @@ class Termcad(App):
         input turns, zooms or pans, so the frame may use the simplified mesh (see SETTLE)."""
         if moving:
             self._stop_settle()            # still moving: the full-detail frame waits for the input to stop
+            now = time.monotonic()
+            self._settle_delay = SETTLE_REPEAT if now - self._last_move <= REPEAT_GAP else SETTLE
+            self._last_move = now
         else:
             self._full_next = True
         if not self._pending:
@@ -625,7 +645,7 @@ class Termcad(App):
             self._drawn_fast = fast
             self._stop_settle()
             if fast:
-                self._settle_timer = self.set_timer(SETTLE, self._settle)
+                self._settle_timer = self.set_timer(self._settle_delay, self._settle)
         view.refresh()
         self.update_status()
 
@@ -957,16 +977,17 @@ class Termcad(App):
 
     # ---- files -----------------------------------------------------------
     def browse(self, step: int) -> None:
-        if self.current is None:
+        here = self.loading_path or self.current    # a repeated ] steps on from the file already asked for
+        if here is None:
             self.say("no file open")
             return
-        files = supported_files(self.current.parent)
+        files = supported_files(here.parent)
         if not files:
             self.say("no supported files in this folder", error=True)
             return
         names = [p.name for p in files]
-        if self.current.name in names:
-            i = (names.index(self.current.name) + step) % len(files)
+        if here.name in names:
+            i = (names.index(here.name) + step) % len(files)
         else:
             i = 0 if step > 0 else len(files) - 1
         self.open_path(files[i])
@@ -987,29 +1008,66 @@ class Termcad(App):
         self.confirm = None
         self.generation += 1
         self._cancel = threading.Event()
+        self.loading_path = path
         self.say(f"loading {path.name} …  (Esc cancels)")
-        # A daemon thread, not a Textual worker: those run in asyncio's default executor, which is joined
-        # at exit, so quitting would wait for a Scene build that cannot be cancelled.
-        self._load_thread = threading.Thread(target=self._load, name="termcad-load", daemon=True,
-                                             args=(path, self.generation, self._cancel, convert_big))
-        self._load_thread.start()
+        with self._load_cv:
+            self._load_next = (path, self.generation, self._cancel, convert_big)   # replaces a queued one
+            self._load_cv.notify()
+            if self._load_thread is None or not self._load_thread.is_alive():
+                # A daemon thread, not a Textual worker: those run in asyncio's default executor, which is
+                # joined at exit, so quitting would wait for a Scene build that cannot be cancelled.
+                self._load_thread = threading.Thread(target=self._loader, name="termcad-load", daemon=True)
+                self._load_thread.start()
+
+    def _loader(self) -> None:
+        """The load thread: one load at a time, always the latest request."""
+        while True:
+            with self._load_cv:
+                while self._load_next is None:
+                    self._load_running = False
+                    self._load_cv.wait()
+                job, self._load_next = self._load_next, None
+                self._load_running = True
+            self._load(*job)
+
+    def load_busy(self) -> bool:
+        """A load is running or waiting for the load thread."""
+        with self._load_cv:
+            return self._load_running or self._load_next is not None
 
     def cancel_load(self, quiet: bool = False) -> bool:
-        """Stop the running load, if any; the part on screen stays. Returns True if one was running."""
+        """Stop the running load, if any; the part on screen stays. Returns True if one was running.
+        Esc (not quiet) cannot cancel a big part whose file is already read: the old part was dropped
+        to make room for it (RELEASE_TRIS), so it is shown when ready. A newer open or quitting can."""
         ev = getattr(self, "_cancel", None)
         if ev is None or ev.is_set():
             return False
+        if not quiet and self._released_gen == self.generation:
+            self.say(f"too late to cancel: {self.loading_path.name} is being prepared")
+            return True
         ev.set()
         self.generation += 1                     # its result, if it still arrives, is ignored
+        self.loading_path = None
         if not quiet:
             self.say("Load cancelled.")
         return True
 
+    def _release_old(self, gen: int) -> None:
+        """The next big part is read: drop the old Scene so both are never in memory at once. The last
+        frame stays on screen; input is not drawn until the new part is ready."""
+        if gen == self.generation and self.scene is not None:
+            self.scene = None
+            self._released_gen = gen
+
     def _load(self, path: Path, gen: int, cancel: threading.Event, convert_big: bool = False) -> None:
         try:
             model = load(path, cancel=cancel, convert_big=True) if convert_big else load(path, cancel=cancel)
+            if cancel.is_set():
+                return                           # replaced or cancelled meanwhile: build nothing for it
             scene = bbox = None
             if model.tris is not None:
+                if len(model.tris) >= RELEASE_TRIS:
+                    self._from_load(self._release_old, gen)
                 pts = model.tris.reshape(-1, 3)
                 bbox = (pts.min(axis=0), pts.max(axis=0)) if len(pts) else None
                 scene = render.Scene(model.tris, model.colors)
@@ -1041,6 +1099,16 @@ class Termcad(App):
     def _failed(self, gen: int, message: str) -> None:
         if gen == self.generation:
             self._cancel.set()
+            self.loading_path = None
+            if self._released_gen == gen:        # the old part was already dropped for this one
+                self._released_gen = None
+                self.model = self.scene = self.bbox = None
+                self.query_one(View).strips = None
+                self.query_one(TreeView).set_tree(None)
+                self.update_tree_panel()
+                self.show_details()
+                self.query_one("#header", Static).update(self.header_text())
+                self.query_one(View).refresh()
             self.say(message, error=True)
 
     def _ask_convert(self, gen: int, path: Path, count, message: str) -> None:
@@ -1048,6 +1116,7 @@ class Termcad(App):
         if gen != self.generation:
             return
         self._cancel.set()
+        self.loading_path = None
         self.confirm = (path, count)
         n = f"{count:,} components" if isinstance(count, int) else "many components"
         self.say(f"{path.name} has {n}. Convert it through SolidWorks? y/n")
@@ -1068,6 +1137,7 @@ class Termcad(App):
         if gen != self.generation:
             return  # a newer file was opened meanwhile, or the load was cancelled
         self._cancel.set()
+        self.loading_path = self._released_gen = None
         self.model, self.scene, self.bbox = model, scene, bbox
         self.pivot, self.hidden, self.tree_picked = None, None, False
         self.query_one(TreeView).set_tree(getattr(model, "tree", None))

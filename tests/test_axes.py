@@ -23,11 +23,15 @@ def is_braille(ch):
 def marker(cam, style="ascii"):
     """Letter positions relative to the origin cell (dx right, dy up), and the frame."""
     f = draw(Scene(box()), cam, COLS, ROWS, style, axes=True)
+    plain = draw(Scene(box()), cam, COLS, ROWS, style, axes=False)
     pos = {}
     for r in range(TOP, TOP + AXIS_H):
         for c in range(LEFT, LEFT + AXIS_W):
             ch = f.chars[r, c]
-            if ch in "XYZxyz":
+            # Only cells the marker drew: the code style's background is termcad's own source text,
+            # whose letters move whenever that source changes.
+            if ch in "XYZxyz" and (ch != plain.chars[r, c] or f.fg is not None and plain.fg is not None
+                                   and (f.fg[r, c] != plain.fg[r, c]).any()):
                 pos[ch] = (c - OX, OY - r)
     return pos, f
 
