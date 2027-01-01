@@ -446,3 +446,84 @@ def test_print_shows_warnings_cleaned(tmp_path, capsys, monkeypatch):
     out, err = capsys.readouterr()
     assert "warning: warn" in err and "pwn" in err
     assert_clean(out, err)
+
+
+# ---------------------------------------------------------------- review round 2: result size (finding 1)
+
+def count_rows(nodes):
+    n, stack = 0, list(nodes)
+    while stack:
+        x = stack.pop()
+        n += 1
+        stack.extend(x.children)
+    return n
+
+
+def test_tree_cut_to_cap_depth_first(tmp_path):
+    m = sandbox.load_isolated(tmp_path / "x.3mf", _target=T + "big_tree")
+    assert sandbox.MAX_TREE_ROWS == 50_000
+    assert count_rows(m.tree) == 50_000
+    assert len(m.tree) == 50 and all(len(r.children) == 1000 for r in m.tree[:49])
+    assert len(m.tree[49].children) == 50_000 - 49 * 1001 - 1 and m.tree[49].children[-1].name == "c49.949"
+    assert m.warnings[0] == "Tree cut to 50,000 of 300,300 rows."
+
+
+def test_long_text_and_many_warnings_capped(tmp_path):
+    m = sandbox.load_isolated(tmp_path / "x.3mf", _target=T + "long_text")
+    cap = sandbox.MAX_TEXT
+    assert cap == 4000 and len(m.note) <= cap
+    node = m.tree[0]
+    assert len(node.name) <= cap and len(node.type) <= cap
+    assert len(node.details) <= sandbox.MAX_DETAILS and node.details["ok"] == "short"
+    assert all(len(k) <= cap and len(v) <= cap for k, v in node.details.items())
+    assert len(m.warnings) == sandbox.MAX_WARNINGS == 100
+    assert all(len(w) <= cap for w in m.warnings) and "more warnings" in m.warnings[-1]
+
+
+def test_tree_text_budget(monkeypatch):
+    from termcad.types import Model, Node
+    monkeypatch.setattr(sandbox, "TREE_TEXT_BUDGET", 100)
+    m = Model("x", tree=[Node("a" * 60, children=[Node("b" * 60), Node("c" * 60)])])
+    sandbox._limit(m)
+    names = [m.tree[0].name, m.tree[0].children[0].name, m.tree[0].children[1].name]
+    assert sum(map(len, names)) <= 100 + 2 and names[0] == "a" * 60
+
+
+def test_result_cap_is_16_mb():
+    assert sandbox.RESULT_MAX_BYTES == 16 << 20
+
+
+def test_tree_budget_also_bounds_details(monkeypatch):
+    from termcad.types import Model, Node
+    monkeypatch.setattr(sandbox, "TREE_TEXT_BUDGET", 1000)
+    m = Model("x", tree=[Node(f"n{i}", details={f"k{j}": j for j in range(200)}) for i in range(100)])
+    sandbox._limit(m)
+    assert sum(len(n.details) for n in m.tree) <= 1000 // 8 + 1
+
+
+# ---------------------------------------------------------------- review round 2: Ctrl+C in the CLI (finding 2)
+
+def test_ctrl_c_during_print_is_a_short_message(tmp_path, tmpd, capsys, monkeypatch):
+    real = sandbox.load
+    monkeypatch.setattr(sandbox, "load", lambda path, **kw: real(path, _target=T + "stubborn", **kw))
+    p = small_3mf(tmp_path / "x.3mf")
+    box = {}
+    interrupt_when_started(p, box)
+    assert cli.main([str(p), "--print", "--size", "30x10"]) == 130
+    out, err = capsys.readouterr()
+    assert err == "termcad: interrupted\n" and "Traceback" not in out + err
+    assert not alive(box["pid"]) and no_folders(tmpd)
+
+
+def test_ctrl_c_during_export_is_a_short_message(tmp_path, tmpd, capsys, monkeypatch):
+    real = sandbox.load_isolated
+    monkeypatch.setattr(sandbox, "load_isolated",
+                        lambda path, **kw: real(path, **{**kw, "_target": T + "stubborn"}))
+    src = tmp_path / "p.sldprt"
+    src.write_bytes(b"junk")
+    box = {}
+    interrupt_when_started(src, box)
+    assert cli.main(["export", str(src)]) == 130
+    assert capsys.readouterr().err == "termcad: interrupted\n"
+    assert not alive(box["pid"]) and no_folders(tmpd)
+    assert not (tmp_path / "p.termcad").exists() and not list(tmp_path.glob(".p.termcad.*"))

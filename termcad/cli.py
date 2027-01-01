@@ -131,7 +131,16 @@ def _export(src: Path, out: Path, yes: bool) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    argv = sys.argv[1:] if argv is None else argv
+    """Exit code. Ctrl+C is a short message and 130, not a traceback (a loader child is killed, or on
+    Windows a SolidWorks one asked to stop, by termcad.sandbox as it unwinds)."""
+    try:
+        return _main(sys.argv[1:] if argv is None else argv)
+    except KeyboardInterrupt:
+        say("termcad: interrupted")
+        return 130
+
+
+def _main(argv: list[str]) -> int:
     if argv and argv[0] == "export":
         return export_main(argv[1:])
     from termcad.app import VIEWS, supported_files

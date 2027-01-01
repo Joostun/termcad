@@ -26,7 +26,7 @@ def polite(path):
     return Model(path)
 
 
-def stubborn(path):
+def stubborn(path, **opts):
     """Ignores stop requests."""
     _mark(path, ".pid", str(os.getpid()))
     time.sleep(600)
@@ -120,3 +120,19 @@ def hog_after_stop(path):
         time.sleep(0.02)
     _mark(path, ".reached")
     time.sleep(600)
+
+
+# ---------------------------------------------------------------- review round 2: result size
+
+def big_tree(path):
+    """300 rows with 1,000 children each: 300,300 rows."""
+    from termcad.types import Node
+    tree = [Node(f"r{i}", children=[Node(f"c{i}.{j}") for j in range(1000)]) for i in range(300)]
+    return Model(path, image=np.zeros((2, 2)), tree=tree)
+
+
+def long_text(path):
+    from termcad.types import Node
+    big = "x" * 1_000_000
+    node = Node(big, type=big, details={big: big, "ok": "short", **{f"k{i}": "v" for i in range(500)}})
+    return Model(path, image=np.zeros((2, 2)), note=big, tree=[node], warnings=[big] + [f"w{i}" for i in range(1000)])
