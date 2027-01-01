@@ -26,7 +26,7 @@ def polite(path):
     return Model(path)
 
 
-def stubborn(path):
+def stubborn(path, **opts):
     """Ignores stop requests."""
     _mark(path, ".pid", str(os.getpid()))
     time.sleep(600)

@@ -499,3 +499,31 @@ def test_tree_budget_also_bounds_details(monkeypatch):
     m = Model("x", tree=[Node(f"n{i}", details={f"k{j}": j for j in range(200)}) for i in range(100)])
     sandbox._limit(m)
     assert sum(len(n.details) for n in m.tree) <= 1000 // 8 + 1
+
+
+# ---------------------------------------------------------------- review round 2: Ctrl+C in the CLI (finding 2)
+
+def test_ctrl_c_during_print_is_a_short_message(tmp_path, tmpd, capsys, monkeypatch):
+    real = sandbox.load
+    monkeypatch.setattr(sandbox, "load", lambda path, **kw: real(path, _target=T + "stubborn", **kw))
+    p = small_3mf(tmp_path / "x.3mf")
+    box = {}
+    interrupt_when_started(p, box)
+    assert cli.main([str(p), "--print", "--size", "30x10"]) == 130
+    out, err = capsys.readouterr()
+    assert err == "termcad: interrupted\n" and "Traceback" not in out + err
+    assert not alive(box["pid"]) and no_folders(tmpd)
+
+
+def test_ctrl_c_during_export_is_a_short_message(tmp_path, tmpd, capsys, monkeypatch):
+    real = sandbox.load_isolated
+    monkeypatch.setattr(sandbox, "load_isolated",
+                        lambda path, **kw: real(path, **{**kw, "_target": T + "stubborn"}))
+    src = tmp_path / "p.sldprt"
+    src.write_bytes(b"junk")
+    box = {}
+    interrupt_when_started(src, box)
+    assert cli.main(["export", str(src)]) == 130
+    assert capsys.readouterr().err == "termcad: interrupted\n"
+    assert not alive(box["pid"]) and no_folders(tmpd)
+    assert not (tmp_path / "p.termcad").exists() and not list(tmp_path.glob(".p.termcad.*"))
