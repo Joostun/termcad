@@ -4,7 +4,8 @@ The part never moves on its own: input handlers only change the camera and ask f
 render; at most one render is pending at a time, so a burst of keys draws one frame.
 
 Detail: while the part is being turned, zoomed or panned (keys, drag, wheel) frames use the renderer's
-simplified mesh (draw(detail="fast")); SETTLE seconds after the last such input one full-detail frame
+simplified mesh (draw(detail="fast")); SETTLE (a single input) or SETTLE_REPEAT (after a stream of inputs,
+e.g. auto-repeat) seconds after the last such input one full-detail frame
 is drawn, then nothing. Every other frame (load, preset view, style, colour, resize, tree) is full
 detail and needs no extra frame. A renderer whose draw() has no `detail` argument draws full frames only.
 
@@ -25,6 +26,7 @@ from __future__ import annotations
 import inspect
 import os
 import re
+import time
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -107,10 +109,14 @@ DRAG_YAW = 1.5
 DRAG_PITCH = 3.0
 RELEASE_TRIS = 200_000   # a new part this big: the old Scene is dropped before the new one is built
 LOAD_JOIN = 0.1   # seconds run() waits, on the way out, for a cancelled load to finish
-# Seconds after the last move input before the one full-detail frame. Longer than the OS key-repeat
-# delay (macOS ~375 ms, Windows 500 ms by default), so holding an arrow draws no full frame before the
-# first repeat.
-SETTLE = 0.6
+# Seconds after the last move input before the one full-detail frame. After a fresh input (none in the
+# REPEAT_GAP before it) the wait is SETTLE, longer than the OS key-repeat delay (macOS ~375 ms, Windows
+# 500 ms, X11 660 ms by default, about 1 s at the slow end), so holding an arrow draws no full frame
+# before the first repeat. Once inputs come as a stream (auto-repeat, drag, wheel) it is SETTLE_REPEAT
+# after the last one.
+SETTLE = 1.1
+SETTLE_REPEAT = 0.3
+REPEAT_GAP = 0.15
 ARROW_STEP = 5    # degrees per arrow tap
 BIG_STEP = 45     # shift+arrow
 FINE_STEP = 1     # ctrl+arrow (macOS Terminal/iTerm2 option+←/→ arrive as ctrl+←/→ too) or alt+arrow
@@ -539,6 +545,8 @@ class Termcad(App):
         self._full_next = True     # a render asked for full detail since the last frame
         self._drawn_fast = False   # the last frame used the simplified mesh: one full frame is owed
         self._settle_timer = None
+        self._settle_delay = SETTLE
+        self._last_move = float("-inf")   # time.monotonic() of the last move input
         self._detail_fn = self._detail_ok = None
         self._drawn_size = None    # (cols, rows) of the last frame drawn
         # Loading: one daemon thread runs one load (and its Scene build) at a time. A newer open replaces
@@ -594,6 +602,9 @@ class Termcad(App):
         input turns, zooms or pans, so the frame may use the simplified mesh (see SETTLE)."""
         if moving:
             self._stop_settle()            # still moving: the full-detail frame waits for the input to stop
+            now = time.monotonic()
+            self._settle_delay = SETTLE_REPEAT if now - self._last_move <= REPEAT_GAP else SETTLE
+            self._last_move = now
         else:
             self._full_next = True
         if not self._pending:
@@ -634,7 +645,7 @@ class Termcad(App):
             self._drawn_fast = fast
             self._stop_settle()
             if fast:
-                self._settle_timer = self.set_timer(SETTLE, self._settle)
+                self._settle_timer = self.set_timer(self._settle_delay, self._settle)
         view.refresh()
         self.update_status()
 

@@ -437,7 +437,7 @@ async def test_a_crash_during_a_load_cancels_it(monkeypatch):
     assert seen["cancel"].is_set()
 
 
-@pytest.mark.parametrize("initial", [0.375, 0.5])       # macOS and Windows default key-repeat delays
+@pytest.mark.parametrize("initial", [0.375, 0.5, 0.66, 1.0])   # macOS, Windows, X11 defaults; a slow setting
 async def test_holding_a_key_with_os_repeat_delay_draws_no_full_frame(dr, initial):
     app = Termcad("part.stl")
     async with app.run_test(size=(80, 30)) as pilot:
@@ -553,3 +553,22 @@ async def test_big_part_releases_the_old_scene_before_building_the_new(tmp_path,
         assert "being prepared" in status(app)
         await wait_idle(app, pilot)
         assert app.model.path.name == "b.stl" and app.scene is not None
+
+
+async def test_a_single_tap_waits_longer_than_a_key_repeat_stream(dr):
+    app = Termcad("part.stl")
+    async with app.run_test(size=(80, 30)) as pilot:
+        await settle(app, pilot)
+        n = len(dr.details)
+        await pilot.press("right")                          # one tap: the full frame comes after SETTLE
+        await pilot.pause(app_mod.SETTLE - 0.25)
+        assert dr.details[n:] == ["fast"]
+        await pilot.pause(0.5)
+        assert dr.details[n:] == ["fast", "full"]
+        for _ in range(10):                                 # a repeat stream: soon after the last one
+            await pilot.press("right")
+            await pilot.pause(0.033)
+        n = len(dr.details)
+        await pilot.pause(app_mod.SETTLE_REPEAT + 0.25)
+        assert dr.details[n:] == ["full"]
+        assert await quiet(pilot, dr, 1.0) == []
