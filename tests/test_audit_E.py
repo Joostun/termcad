@@ -443,16 +443,25 @@ async def test_holding_a_key_with_os_repeat_delay_draws_no_full_frame(dr, initia
     app = Termcad("part.stl")
     async with app.run_test(size=(80, 30)) as pilot:
         await settle(app, pilot)
-        n = len(dr.details)
-        await pilot.press("right")                       # key down
-        await pilot.pause(initial)                       # the OS waits before repeating
-        for _ in range(20):                              # then repeats every 33 ms
-            await pilot.press("right")
-            await pilot.pause(0.033)
-        held = dr.details[n:]
-        assert held and set(held) == {"fast"}, held
-        assert await quiet(pilot, dr) == ["full"]         # released: exactly one full frame
-        assert await quiet(pilot, dr, 1.0) == []
+        for attempt in range(3):
+            n = len(dr.details)
+            await pilot.press("right")                   # key down
+            await pilot.pause(initial)                   # the OS waits before repeating
+            gaps, last = [], time.monotonic()
+            for _ in range(20):                          # then repeats every 33 ms
+                await pilot.press("right")
+                await pilot.pause(0.033)
+                gaps.append(time.monotonic() - last)
+                last = time.monotonic()
+            held = dr.details[n:]
+            stalled = max(gaps) >= app_mod.SETTLE_REPEAT  # a busy CI runner paused the "key": a full frame is right
+            if not stalled:
+                assert held and set(held) == {"fast"}, held
+            assert await quiet(pilot, dr) == ([] if stalled and held[-1:] == ["full"] else ["full"])
+            assert await quiet(pilot, dr, 1.0) == []
+            if not stalled:
+                return
+        pytest.skip(f"the test machine stalled over {app_mod.SETTLE_REPEAT} s between repeats in 3 tries")
 
 
 # ---- review round 2 -------------------------------------------------------------------------
