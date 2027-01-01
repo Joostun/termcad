@@ -119,12 +119,32 @@ def to_model(b: Bundle, path, budget: int | None = None) -> Model:
     if tree is not None:
         _remap(tree, orig_start[:keep], orig_end[:keep], new_start, new_end, total,
                int(orig_end[keep - 1]) if keep else 0)
+        if not np.array_equal(new_sizes, sizes[:keep]):
+            fix_per_copy(tree, new_start, new_sizes)
     note = b.note
     if not len(out):
         if b.image is not None:
             return Model(path, image=b.image, note=note, tree=tree, warnings=warnings)
         raise LoadError(f"{path.name}: nothing to draw (no meshes and no preview).")
     return Model(path, tris=out, note=note, tree=tree, warnings=warnings)
+
+
+_PER_COPY = re.compile(r"\(\d[\d,]* triangles per copy\)")
+
+
+def fix_per_copy(nodes, starts, sizes) -> None:
+    """After meshes were simplified: each tree row's '(N triangles per copy)' detail becomes the size of the
+    copy its (remapped) range starts with. starts / sizes: each drawn instance's range in the new mesh."""
+    starts = np.asarray(starts)
+    for n in nodes:
+        g = n.details.get("geometry")
+        if g and n.tris is not None and _PER_COPY.search(g):
+            i = int(np.searchsorted(starts, n.tris[0]))
+            while i + 1 < len(starts) and sizes[i] == 0 and starts[i + 1] == n.tris[0]:
+                i += 1                                   # skip empty copies sharing the start
+            if i < len(starts) and starts[i] == n.tris[0]:
+                n.details["geometry"] = _PER_COPY.sub(f"({int(sizes[i])} triangles per copy)", g)
+        fix_per_copy(n.children, starts, sizes)
 
 
 def _remap(nodes, os_, oe, ns, ne, total, drawn_to: int | None = None):

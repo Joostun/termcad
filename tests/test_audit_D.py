@@ -582,3 +582,75 @@ def test_batches_match_face_by_face_decoding(monkeypatch):
         monkeypatch.setattr(swtess, "CHUNK", chunk)
         got, skipped = swtess.decode(blob)
         assert skipped == 1 and got.dtype == np.float64 and np.array_equal(got, want)
+
+
+# ---------------------------------------------------------------- review round 2: per-copy counts when drawing
+
+def _per_copy(node) -> int:
+    import re
+    return int(re.search(r"\((\d+) triangles per copy\)", node.details["geometry"]).group(1))
+
+
+def test_reopened_export_over_budget_says_drawn_triangles_per_copy(tmp_path):
+    src, _ = big_direct_asm(tmp_path)
+    out = tmp_path / "asm.termcad"
+    sw.export_target(src, str(out))
+    m = pf.load(out)                                                       # 300k placed: over the 150k budget
+    assert len(m.tris) <= assembly.TOTAL_TRIS
+    for n in m.tree:
+        assert _per_copy(n) < BIG and (n.tris[1] - n.tris[0]) == _per_copy(n) * n.count
+    direct = sw.load(src)                                                  # the direct view agrees with itself
+    for n in direct.tree:
+        assert (n.tris[1] - n.tris[0]) == _per_copy(n) * n.count
+
+
+def test_per_copy_follows_the_first_copy_when_copies_are_dropped():
+    from termcad.types import Node
+    t = dense(100, 9)
+    bun = pf.Bundle("x.sldasm", meshes=[("p", t)], instances=[(0, np.eye(4))] * 20,
+                    tree=[Node("p", kind="component", count=20, tris=(0, 2000),
+                               details={"geometry": "p.stl (100 triangles per copy)"})])
+    m = pf.to_model(bun, "x.sldasm", budget=1000)
+    n = m.tree[0]
+    drawn = n.tris[1] - n.tris[0]
+    assert drawn <= 1000 and _per_copy(n) < 100 and drawn % _per_copy(n) == 0
+
+
+# ---------------------------------------------------------------- review round 2: feature rows are capped
+
+def count_rows(nodes) -> int:
+    return sum(1 + count_rows(n.children) for n in nodes)
+
+
+def keywords_part(tmp_path, n: int, sketches: bool = False):
+    from tests.test_solidworks import png_bytes
+    ents = []
+    for i in range(2, n + 2):
+        if sketches and i % 2:
+            ents.append(f'<Sketch id="{i}" Name="Sketch{i}" Type="ProfileFeature"/>')
+        else:
+            kids = f' DissectableChildren="{i + 1}"' if sketches else ""
+            ents.append(f'<Feature id="{i}" Name="f{i}" Type="Extrusion"{kids}/>')
+    return b.write(tmp_path / f"kw{n}.sldprt", b.record(sw.KEYWORDS, b.keywords(ents)),
+                   b.record("PreviewPNG", png_bytes()))
+
+
+def test_feature_list_is_cut_with_a_warning(tmp_path):
+    p = keywords_part(tmp_path, 30_000)
+    m = sw.load(p)
+    assert count_rows(m.tree) == sw.MAX_FEATURE_ROWS + 1                 # + the row saying so
+    assert m.tree[-1].name == f"Feature list cut to {sw.MAX_FEATURE_ROWS:,} of 30,000 rows"
+    assert f"Feature list cut to {sw.MAX_FEATURE_ROWS:,} of 30,000 rows" in m.warnings
+    assert [n.name for n in m.tree[:2]] == ["f2", "f3"]                   # the first ones by id are kept
+
+
+def test_nested_sketches_count_as_rows(tmp_path):
+    p = keywords_part(tmp_path, 2 * sw.MAX_FEATURE_ROWS + 10, sketches=True)
+    m = sw.load(p)
+    assert count_rows(m.tree) == sw.MAX_FEATURE_ROWS + 1
+    assert m.tree[0].children and m.tree[0].children[0].name == "Sketch3"
+
+
+def test_small_feature_list_not_cut(tmp_path):
+    m = sw.load(keywords_part(tmp_path, 100))
+    assert count_rows(m.tree) == 100 and not [w for w in m.warnings if "cut" in w]
