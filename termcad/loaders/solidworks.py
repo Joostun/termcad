@@ -129,7 +129,7 @@ def bundle(path, convert_big: bool = False, full: bool = False) -> pf.Bundle:
     swfile.check_file_size(path)
     stopping.check()
     reason = ""
-    if sys.platform == "win32":
+    if sys.platform == "win32" and _solidworks_installed():
         try:
             return _com_bundle(path, convert_big)
         except ConfirmNeeded:
@@ -143,6 +143,16 @@ def bundle(path, convert_big: bool = False, full: bool = False) -> pf.Bundle:
         b.warnings.insert(0, f"{reason}; showing what the file itself holds")
         b.note += f" ({reason})"
     return b
+
+
+def _solidworks_installed() -> bool:
+    """SolidWorks has registered its COM class (so pywin32 alone, on a machine without it, changes nothing)."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, "SldWorks.Application\\CLSID"):
+            return True
+    except (ImportError, OSError):
+        return False
 
 
 def _why(e: BaseException) -> str:

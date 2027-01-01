@@ -519,6 +519,7 @@ def fake_com(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "pythoncom", pythoncom)
     monkeypatch.setattr(sw, "cache_dir", lambda: tmp_path / "cache")
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sw, "_solidworks_installed", lambda: True)
     src = tmp_path / "part.sldprt"
     src.write_bytes(b"not really solidworks")
     state.src = src
@@ -741,3 +742,40 @@ def test_load_turns_solidworks_y_up_into_z_up(tmp_path):
     assert np.allclose(turned[..., 0], raw[..., 0])
     assert np.allclose(turned[..., 1], -raw[..., 2])
     assert np.allclose(turned[..., 2], raw[..., 1])
+
+
+def test_windows_without_solidworks_reads_the_file_quietly(tmp_path, monkeypatch):
+    # Seen on GitHub's Windows runners (pywin32 installed, no SolidWorks): every SolidWorks file came with
+    # "SolidWorks export failed: com_error: (-2147221005, 'Invalid class string')". Not having SolidWorks is
+    # normal: the file's own data is shown, with no warning, and SolidWorks is never asked for.
+    from tests.test_export import part_with_mesh
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sw, "_solidworks_installed", lambda: False)
+    monkeypatch.setattr(sw, "_com_bundle", lambda *a: pytest.fail("SolidWorks must not be asked for"))
+    m = sw.load(part_with_mesh(tmp_path / "cube.SLDPRT", size=0.02))
+    assert m.tris.shape == (12, 3, 3) and m.note == sw.DISPLAY_NOTE and not m.warnings
+
+
+def test_solidworks_installed_reads_the_registry(monkeypatch):
+    import types as t
+    calls = []
+
+    class Key:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def open_key(root, sub):
+        calls.append(sub)
+        if sub != "SldWorks.Application\\CLSID":
+            raise OSError("not found")
+        return Key()
+    winreg = t.SimpleNamespace(HKEY_CLASSES_ROOT=0, OpenKey=open_key)
+    monkeypatch.setitem(sys.modules, "winreg", winreg)
+    assert sw._solidworks_installed() is True
+    winreg.OpenKey = lambda root, sub: (_ for _ in ()).throw(OSError("not found"))
+    assert sw._solidworks_installed() is False
+    monkeypatch.setitem(sys.modules, "winreg", None)          # not Windows: no winreg at all
+    assert sw._solidworks_installed() is False
