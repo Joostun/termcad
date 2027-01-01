@@ -452,3 +452,104 @@ async def test_holding_a_key_with_os_repeat_delay_draws_no_full_frame(dr, initia
         assert held and set(held) == {"fast"}, held
         assert await quiet(pilot, dr) == ["full"]         # released: exactly one full frame
         assert await quiet(pilot, dr, 1.0) == []
+
+
+# ---- review round 2 -------------------------------------------------------------------------
+class Builds:
+    """Counts loads and Scene builds running at once (both take a while and ignore cancel)."""
+
+    def __init__(self, load_s=0.15, scene_s=0.15):
+        self.lock = threading.Lock()
+        self.now = self.most = 0
+        self.loads, self.scenes = [], []
+        self.load_s, self.scene_s = load_s, scene_s
+        self.gate = None          # an Event: loads wait for it (the ] presses all land meanwhile)
+
+    def busy(self, seconds, gate=None):
+        with self.lock:
+            self.now += 1
+            self.most = max(self.most, self.now)
+        if gate is not None:
+            gate.wait(10)
+        time.sleep(seconds)
+        with self.lock:
+            self.now -= 1
+
+    def load(self, path, cancel=None, **opts):
+        self.loads.append(Path(path).name)
+        self.busy(self.load_s, self.gate)
+        return fake_load(path)
+
+    def scene(self, tris, colors=None):
+        self.scenes.append(len(tris))
+        self.busy(self.scene_s)
+        return SimpleNamespace(n=len(tris))
+
+
+async def wait_idle(app, pilot, timeout=10):
+    end = time.monotonic() + timeout
+    while app.load_busy() and time.monotonic() < end:
+        await pilot.pause(0.02)
+    await pilot.pause()
+    await pilot.pause()
+
+
+async def test_many_next_presses_build_one_at_a_time_and_show_the_last(tmp_path, monkeypatch):
+    for n in "abcdefg":
+        (tmp_path / f"{n}.stl").write_bytes(b"")
+    b = Builds()
+    r = FakeRender()
+    r.Scene = b.scene
+    monkeypatch.setattr(app_mod, "render", r)
+    monkeypatch.setattr(app_mod, "load", b.load)
+    app = Termcad(str(tmp_path / "a.stl"))
+    async with app.run_test(size=(100, 30)) as pilot:
+        await wait_idle(app, pilot)
+        assert app.model.path.name == "a.stl"
+        b.loads.clear(), b.scenes.clear()
+        b.gate = threading.Event()
+        for _ in range(5):                                  # ] five times while b.stl is still loading
+            await pilot.press("right_square_bracket")
+            await pilot.pause(0.03)
+        b.gate.set()
+        await wait_idle(app, pilot)
+        assert app.model.path.name == "f.stl"               # a + 5: each ] steps from the file asked for
+        assert b.most == 1                                  # never two loads / builds at once
+        assert b.loads == ["b.stl", "f.stl"]                # c, d, e were replaced before they started
+        assert len(b.scenes) == 1                           # and b, replaced while loading, built no Scene
+        assert "f.stl" in str(app.query_one("#header").render())
+        await pilot.press("left_square_bracket")            # and back from the part on screen
+        await wait_idle(app, pilot)
+        assert app.model.path.name == "e.stl"
+
+
+async def test_big_part_releases_the_old_scene_before_building_the_new(tmp_path, monkeypatch):
+    for n in "ab":
+        (tmp_path / f"{n}.stl").write_bytes(b"")
+    big = np.zeros((app_mod.RELEASE_TRIS, 3, 3))
+    def load(path, cancel=None, **opts):
+        return Model(Path(path), tris=big)
+
+    def scene(tris, colors=None):
+        time.sleep(1.0)
+        return SimpleNamespace(n=len(tris))
+
+    r = FakeRender()
+    monkeypatch.setattr(app_mod, "render", r)
+    monkeypatch.setattr(app_mod, "load", load)
+    app = Termcad(str(tmp_path / "a.stl"))
+    r.Scene = lambda tris, colors=None: SimpleNamespace(n=len(tris))
+    async with app.run_test(size=(100, 30)) as pilot:
+        await wait_idle(app, pilot)
+        r.Scene = scene
+        await pilot.press("right_square_bracket")
+        await pilot.pause(0.15)
+        assert app.scene is None and app.query_one(View).strips is not None   # last frame stays shown
+        n = r.draws
+        await pilot.press("right")                          # nothing to turn meanwhile: no frame, no crash
+        await pilot.pause()
+        assert r.draws == n
+        await pilot.press("escape")                         # too late to cancel: it is being prepared
+        assert "being prepared" in status(app)
+        await wait_idle(app, pilot)
+        assert app.model.path.name == "b.stl" and app.scene is not None
