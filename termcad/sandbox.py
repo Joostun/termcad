@@ -39,10 +39,13 @@ folder and read back by the parent, so a 10-million-float array costs one file w
 everything else (note, tree, warnings) is a small pickle in the same folder, which is always removed.
 The memory limit covers the child only, so the parent bounds what it takes back: the child passes tris
 and colors through render.limit_input_src (at most render.INPUT_MAX_TRIS triangles, its warning appended to
-Model.warnings), and the parent reads each .npy header before loading it and refuses (LoadError) a tris
+Model.warnings), the rest of the result is capped (_cap_result: at most MAX_TREE_ROWS tree rows kept
+depth-first with a "Tree cut to ..." warning, MAX_TEXT characters per string, MAX_WARNINGS warnings,
+MAX_DETAILS details per row, TREE_TEXT_BUDGET characters in the whole tree), and the parent reads each .npy header before loading it and refuses (LoadError) a tris
 array with more than INPUT_MAX_TRIS triangles or not (n, 3, 3) float, colours that aren't (n, 3) uint8
 matching tris, an image that isn't 2-D float or has more than IMAGE_MAX_PIXELS pixels, and a result
-pickle over RESULT_MAX_BYTES. The in-process small-STL path goes through render.limit_input_src too; tree ranges are remapped onto the kept triangles.
+pickle over RESULT_MAX_BYTES. The in-process small-STL path goes through render.limit_input_src and
+_cap_result too; tree ranges are remapped onto the kept triangles.
 A child that exits without writing its result (or with a non-zero code) is reported as a crash.
 
 load(path, cancel=None, **opts) is the entry point for the app (opts such as convert_big=True reach the
@@ -82,7 +85,12 @@ INPROCESS_STL_BYTES = 2 * 1024 * 1024
 ARRAYS = ("tris", "colors", "image")
 FALLBACK_MAX_TRIS = 5_000_000   # used only while render.INPUT_MAX_TRIS doesn't exist
 IMAGE_MAX_PIXELS = 4096 * 4096  # as termcad_file.MAX_PREVIEW_PIXELS; previews are thumbnailed to 1024
-RESULT_MAX_BYTES = 64 << 20     # the pickled rest of the Model (note, tree, warnings)
+RESULT_MAX_BYTES = 16 << 20     # the pickled rest of the Model (note, tree, warnings), after the caps below
+MAX_TREE_ROWS = 50_000          # tree Nodes kept, depth-first (about 1 KB each in the viewer)
+MAX_TEXT = 4000                 # characters of a note, warning, name, type, detail key or value
+MAX_WARNINGS = 100
+MAX_DETAILS = 200               # entries of one Node.details
+TREE_TEXT_BUDGET = 2_000_000    # characters of text in the whole tree (<= 8 MB of pickle)
 DEFAULT_TARGET = "termcad.loaders:load"
 STOP_GRACE = 10.0           # parent: seconds a SolidWorks child gets to stop after a stop request, then killed
 CHILD_STOP_GRACE = 30.0     # child: hard-exits this long after a stop request (or its parent's death)
@@ -134,9 +142,76 @@ def _max_tris() -> int:
     return int(getattr(render, "INPUT_MAX_TRIS", FALLBACK_MAX_TRIS))
 
 
+def _clip(text, n: int = MAX_TEXT) -> str:
+    text = text if isinstance(text, str) else str(text)
+    return text if len(text) <= n else text[:max(0, n - 1)] + "…"
+
+
+def _cut_tree(roots: list, cap: int) -> tuple[list, int]:
+    """The first `cap` rows of the tree in depth-first order (children lists are cut), and the total."""
+    out: list = []
+    total = kept = 0
+    stack = [(roots, out, 0)]           # (source list, kept list or None, next index)
+    while stack:
+        src, dst, i = stack.pop()
+        if i >= len(src):
+            continue
+        stack.append((src, dst, i + 1))
+        node = src[i]
+        total += 1
+        kids = list(getattr(node, "children", None) or [])
+        if dst is not None and kept < cap:
+            kept += 1
+            node.children = []
+            dst.append(node)
+            stack.append((kids, node.children, 0))
+        else:
+            stack.append((kids, None, 0))   # only counted
+    return out, total
+
+
+def _cap_result(model):
+    """Bound the pickled part of the Model: tree rows, text lengths, warnings (see the module doc)."""
+    all_warnings = list(getattr(model, "warnings", None) or [])
+    tree = getattr(model, "tree", None)
+    if tree:
+        tree, total = _cut_tree(list(tree), MAX_TREE_ROWS)
+        if total > MAX_TREE_ROWS:
+            all_warnings.insert(0, f"Tree cut to {MAX_TREE_ROWS:,} of {total:,} rows.")
+        budget = [TREE_TEXT_BUDGET]
+
+        def text(v, n=MAX_TEXT):
+            v = _clip(v, min(n, max(1, budget[0])))
+            budget[0] -= len(v)
+            return v
+        stack = list(tree)
+        while stack:
+            node = stack.pop()
+            node.name, node.type, node.kind = text(node.name), text(node.type), _clip(node.kind, 40)
+            d = node.details if isinstance(node.details, dict) else {}
+            details = {}
+            for k, v in list(d.items())[:MAX_DETAILS]:
+                if budget[0] <= 0:          # out of text: no more details at all
+                    break
+                if v is None or isinstance(v, (int, float, bool)):
+                    budget[0] -= 8
+                else:
+                    v = text(v)
+                details[text(k)] = v
+            node.details = details
+            stack.extend(node.children)
+        model.tree = tree
+    if len(all_warnings) > MAX_WARNINGS:
+        more = len(all_warnings) - MAX_WARNINGS + 1
+        all_warnings = all_warnings[:MAX_WARNINGS - 1] + [f"{more:,} more warnings not shown."]
+    model.warnings = [_clip(w) for w in all_warnings]
+    model.note = _clip(getattr(model, "note", "") or "")
+    return model
+
+
 def _limit(model):
     """Pass the model's triangles through render.limit_input_src (if render has it), keeping its warning
-    and remapping the tree's triangle ranges onto the kept triangles."""
+    and remapping the tree's triangle ranges onto the kept triangles; then cap tree and text (_cap_result)."""
     from termcad import render
     limit_src = getattr(render, "limit_input_src", None)
     if limit_src is not None and getattr(model, "tris", None) is not None:
@@ -145,7 +220,7 @@ def _limit(model):
             _remap_tree(getattr(model, "tree", None), np.asarray(src))
         if warning:
             model.warnings = list(model.warnings or []) + [warning]
-    return model
+    return _cap_result(model)
 
 
 def _remap_tree(nodes, src) -> None:
