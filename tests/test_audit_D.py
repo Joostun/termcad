@@ -582,3 +582,35 @@ def test_batches_match_face_by_face_decoding(monkeypatch):
         monkeypatch.setattr(swtess, "CHUNK", chunk)
         got, skipped = swtess.decode(blob)
         assert skipped == 1 and got.dtype == np.float64 and np.array_equal(got, want)
+
+
+# ---------------------------------------------------------------- review round 2: per-copy counts when drawing
+
+def _per_copy(node) -> int:
+    import re
+    return int(re.search(r"\((\d+) triangles per copy\)", node.details["geometry"]).group(1))
+
+
+def test_reopened_export_over_budget_says_drawn_triangles_per_copy(tmp_path):
+    src, _ = big_direct_asm(tmp_path)
+    out = tmp_path / "asm.termcad"
+    sw.export_target(src, str(out))
+    m = pf.load(out)                                                       # 300k placed: over the 150k budget
+    assert len(m.tris) <= assembly.TOTAL_TRIS
+    for n in m.tree:
+        assert _per_copy(n) < BIG and (n.tris[1] - n.tris[0]) == _per_copy(n) * n.count
+    direct = sw.load(src)                                                  # the direct view agrees with itself
+    for n in direct.tree:
+        assert (n.tris[1] - n.tris[0]) == _per_copy(n) * n.count
+
+
+def test_per_copy_follows_the_first_copy_when_copies_are_dropped():
+    from termcad.types import Node
+    t = dense(100, 9)
+    bun = pf.Bundle("x.sldasm", meshes=[("p", t)], instances=[(0, np.eye(4))] * 20,
+                    tree=[Node("p", kind="component", count=20, tris=(0, 2000),
+                               details={"geometry": "p.stl (100 triangles per copy)"})])
+    m = pf.to_model(bun, "x.sldasm", budget=1000)
+    n = m.tree[0]
+    drawn = n.tris[1] - n.tris[0]
+    assert drawn <= 1000 and _per_copy(n) < 100 and drawn % _per_copy(n) == 0
